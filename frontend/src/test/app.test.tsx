@@ -1,0 +1,171 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { getStoredToken, setStoredToken } from "../api/client";
+
+describe("Tomato Control Plane Frontend", () => {
+  beforeEach(() => {
+    setStoredToken(null);
+    window.history.pushState({}, "", "/");
+    vi.restoreAllMocks();
+  });
+
+  it("renders bootstrap form when no users exist and validates password length", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ needs_bootstrap: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Initialize Administrator Account/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/Work email/i), {
+      target: { value: "admin@tomato.ai" },
+    });
+    fireEvent.change(screen.getByLabelText(/Password/i), {
+      target: { value: "short" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Create Admin/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/at least 8 characters/i);
+  });
+
+  it("logs in, displays dashboard metrics, navigates to teams, and handles expired sessions", async () => {
+    const overviewPayload = {
+      total_requests: 42,
+      succeeded_requests: 40,
+      failed_requests: 2,
+      success_rate: 0.9524,
+      error_rate: 0.0476,
+      cache_hits: 9,
+      cache_hit_ratio: 0.2143,
+      fallback_count: 1,
+      guardrail_events: 3,
+      latency_p50_ms: 18.5,
+      latency_p95_ms: 42.1,
+      total_tokens: 12500,
+      total_cost_inr: "14.25",
+      configured_budget_inr: "500.00",
+      provider_distribution: [{ provider: "groq", attempts: 33, tokens: 12500, cost_inr: "14.25" }],
+      team_breakdown: [
+        {
+          team_id: "t1",
+          team_name: "Checkout",
+          budget_inr: "500.00",
+          spend_inr: "14.25",
+          tokens: 12500,
+        },
+      ],
+      recent_activity: [],
+    };
+    const teamsPayload = [
+      {
+        id: "t1",
+        name: "Checkout",
+        slug: "checkout-1a2b",
+        is_active: true,
+        default_provider: null,
+        default_model: null,
+        routing_policy: "cheapest",
+        rpm: 60,
+        budget_inr: "500.00",
+        token_budget: null,
+        spent_inr: "14.25",
+        spent_tokens: 12500,
+        blocked_topics: [],
+        guardrail_config: {},
+        active_keys: 1,
+        created_at: "2026-12-23T00:00:00Z",
+      },
+    ];
+    let expireNext = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(JSON.stringify({ needs_bootstrap: false }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/auth/login")) {
+        return new Response(
+          JSON.stringify({
+            access_token: "jwt.test.token",
+            user: { id: "u1", email: "admin@tomato.ai", name: "Admin", role: "admin", team_id: null },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (expireNext) {
+        return new Response(
+          JSON.stringify({ error: { code: "session_expired", message: "Session expired" } }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/admin/v1/overview")) {
+        return new Response(JSON.stringify(overviewPayload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/teams")) {
+        return new Response(JSON.stringify(teamsPayload), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/teams/t1")) {
+        return new Response(JSON.stringify({ ...teamsPayload[0], keys: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/providers")) {
+        return new Response(
+          JSON.stringify({
+            global_routing_policy: "cheapest",
+            global_default_provider: "groq",
+            global_default_model: null,
+            providers: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Sign in to Control Plane/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/Work email/i), {
+      target: { value: "admin@tomato.ai" },
+    });
+    fireEvent.change(screen.getByLabelText(/Password/i), {
+      target: { value: "StrongPassword123!" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Sign In/i }));
+
+    expect(await screen.findByText(/Platform Overview/i)).toBeInTheDocument();
+    expect(await screen.findByText("42")).toBeInTheDocument();
+    expect(screen.getByText(/18\.5 ms/)).toBeInTheDocument();
+    expect(getStoredToken()).toBe("jwt.test.token");
+
+    fireEvent.click(screen.getByRole("link", { name: /Teams & Keys/i }));
+    expect(await screen.findByText(/Create Team & Issue Key/i)).toBeInTheDocument();
+    expect(await screen.findByText(/checkout-1a2b/i)).toBeInTheDocument();
+
+    // Simulate expired session on next navigation
+    expireNext = true;
+    fireEvent.click(screen.getByRole("link", { name: /Providers & Models/i }));
+    await waitFor(() => {
+      expect(getStoredToken()).toBeNull();
+      expect(screen.getByText(/Sign in to Control Plane/i)).toBeInTheDocument();
+    });
+  });
+});

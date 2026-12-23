@@ -2,13 +2,31 @@
 #   docker compose --env-file .env -f deploy/compose.yaml up -d --build
 name: tomato-ai-platform
 
-x-app-environment: &app-environment
+# What every gateway image needs. The migration gets nothing more.
+x-dependency-environment: &dependency-environment
   TAP_ENVIRONMENT: ${TAP_ENVIRONMENT:-development}
   TAP_LOG_LEVEL: ${TAP_LOG_LEVEL:-INFO}
   TAP_POSTGRES_HOST: postgres
   TAP_POSTGRES_PASSWORD: ${TAP_POSTGRES_PASSWORD:?run scripts/new-env.ps1 first}
   TAP_REDIS_HOST: redis
   TAP_REDIS_PASSWORD: ${TAP_REDIS_PASSWORD:?run scripts/new-env.ps1 first}
+
+x-app-environment: &app-environment
+  <<: *dependency-environment
+  # Empty values are ignored by the gateway.
+  TAP_API_KEY_PEPPER: ${TAP_API_KEY_PEPPER:-}
+  TAP_OPENAI_API_KEY: ${TAP_OPENAI_API_KEY:-}
+  TAP_OPENAI_BASE_URL: ${TAP_OPENAI_BASE_URL:-}
+  TAP_OPENAI_MODELS: ${TAP_OPENAI_MODELS:-}
+  TAP_OPENAI_ENABLED: ${TAP_OPENAI_ENABLED:-}
+  TAP_GROQ_API_KEY: ${TAP_GROQ_API_KEY:-}
+  TAP_GROQ_BASE_URL: ${TAP_GROQ_BASE_URL:-}
+  TAP_GROQ_MODELS: ${TAP_GROQ_MODELS:-}
+  TAP_GROQ_ENABLED: ${TAP_GROQ_ENABLED:-}
+  TAP_DEFAULT_PROVIDER: ${TAP_DEFAULT_PROVIDER:-}
+  TAP_DEFAULT_MODEL: ${TAP_DEFAULT_MODEL:-}
+  TAP_PROVIDER_TIMEOUT_SECONDS: ${TAP_PROVIDER_TIMEOUT_SECONDS:-}
+  TAP_EVAL_HOOKS_ENABLED: ${TAP_EVAL_HOOKS_ENABLED:-}
 
 services:
   postgres:
@@ -47,7 +65,7 @@ services:
       dockerfile: ../deploy/gateway.Dockerfile
     image: tomato-gateway:dev
     command: ["alembic", "upgrade", "head"]
-    environment: *app-environment
+    environment: *dependency-environment
     depends_on:
       postgres:
         condition: service_healthy
@@ -57,7 +75,16 @@ services:
   gateway:
     build: *gateway-build
     image: tomato-gateway:dev
-    environment: *app-environment
+    environment:
+      <<: *app-environment
+      # Request-path settings. An empty mapping value is ignored, leaving the default.
+      TAP_REQUEST_DEADLINE_SECONDS: ${TAP_REQUEST_DEADLINE_SECONDS:-90}
+      TAP_FALLBACK_MODELS: ${TAP_FALLBACK_MODELS:-}
+      # Unset leaves routing off.
+      TAP_ROUTING_POLICY: ${TAP_ROUTING_POLICY:-}
+      TAP_ROUTE_CATALOG: ${TAP_ROUTE_CATALOG:-}
+      TAP_MAX_REQUEST_BODY_BYTES: ${TAP_MAX_REQUEST_BODY_BYTES:-}
+      TAP_EVAL_HOOKS_ALLOW_PRODUCTION: ${TAP_EVAL_HOOKS_ALLOW_PRODUCTION:-}
     ports:
       - "127.0.0.1:${TAP_GATEWAY_PORT:-8000}:8000"
     depends_on:

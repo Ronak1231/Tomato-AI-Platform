@@ -4,11 +4,35 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-from gateway import __version__, health
+from gateway import (
+    __version__,
+    admin,
+    chat,
+    control_auth,
+    evaluation,
+    health,
+    prompts,
+    providers,
+    refund_agent,
+    tracing,
+    usage,
+)
+from gateway.cache import HybridSemanticCache
 from gateway.config import Settings, get_settings
+from gateway.control_auth import SqlUserStore, bootstrap_admin_user
+from gateway.db import SqlTeamStore
 from gateway.dependencies import create_engine, create_redis, postgres_check, redis_check
+from gateway.errors import install_error_handlers
+from gateway.execution import ResilientExecutor
+from gateway.guardrails import SqlGuardrailStore
+from gateway.limits import BodyLimitMiddleware
 from gateway.logging import RequestContextMiddleware, configure_logging
+from gateway.providers import build_registry
+from gateway.ratelimit import RedisRateLimiter
+from gateway.tracing import TraceProcessor
+from gateway.usage import SqlUsageLedger
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -21,12 +45,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # is down and reports that through /health/ready.
         engine = create_engine(settings)
         redis = create_redis(settings)
+        provider_registry = build_registry(settings)
+        user_store = SqlUserStore(engine)
+        trace_processor = TraceProcessor()
+        trace_processor.start()
         app.state.engine = engine
+        app.state.store = SqlTeamStore(engine)
+        app.state.ledger = SqlUsageLedger(engine)
+        app.state.user_store = user_store
+        app.state.providers = provider_registry
+        app.state.executor = ResilientExecutor(
+            settings.provider_timeout_seconds, settings.request_deadline_seconds
+        )
         app.state.redis = redis
+        app.state.rate_limiter = RedisRateLimiter(
+            redis, settings.dependency_timeout_seconds, settings.rate_limit_fail_mode
+        )
+        app.state.cache = HybridSemanticCache(engine, redis, settings.dependency_timeout_seconds)
+        app.state.guardrails = SqlGuardrailStore(engine)
+        app.state.trace_processor = trace_processor
         app.state.checks = {"postgres": postgres_check(engine), "redis": redis_check(redis)}
+        await bootstrap_admin_user(settings, user_store)
         try:
             yield
         finally:
+            await trace_processor.stop()
+            await provider_registry.aclose()
             await redis.aclose()
             await engine.dispose()
 
@@ -40,6 +84,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url=None if production else "/openapi.json",
     )
     app.state.settings = settings
+    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+    if not production and not origins:
+        origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["*"],
+            expose_headers=[
+                "X-Request-ID",
+                "X-Tomato-Cache",
+                "X-RateLimit-Limit",
+                "X-RateLimit-Remaining",
+                "Retry-After",
+            ],
+        )
+    # The last one added is the outermost, so a 413 still gets a request ID and a log line.
+    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_request_body_bytes)
     app.add_middleware(RequestContextMiddleware)
+    install_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(providers.router)
+    app.include_router(chat.router)
+    app.include_router(usage.router)
+    app.include_router(control_auth.router)
+    app.include_router(tracing.router)
+    app.include_router(prompts.router)
+    app.include_router(admin.router)
+    app.include_router(refund_agent.router)
+    if settings.eval_hooks_enabled:
+        app.include_router(evaluation.router)
     return app

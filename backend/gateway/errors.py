@@ -1,0 +1,64 @@
+"""OpenAI-style error responses that never carry internal detail."""
+
+import structlog
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+
+class ApiError(Exception):
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.headers = headers
+
+
+def error_body(status: int, code: str, message: str, param: str | None = None) -> dict[str, object]:
+    kinds = {401: "authentication_error", 403: "permission_error"}
+    kind = kinds.get(status, "invalid_request_error" if status < 500 else "api_error")
+    request_id = structlog.contextvars.get_contextvars().get("request_id")
+    return {
+        "error": {
+            "message": message,
+            "type": kind,
+            "param": param,
+            "code": code,
+            "request_id": request_id,
+        }
+    }
+
+
+async def _api_error(_: Request, error: Exception) -> JSONResponse:
+    assert isinstance(error, ApiError)  # noqa: S101 - registered for ApiError only
+    headers: dict[str, str] = {}
+    if error.status == 401:
+        headers["WWW-Authenticate"] = "Bearer"
+    if error.headers:
+        headers.update(error.headers)
+    return JSONResponse(
+        error_body(error.status, error.code, error.message),
+        error.status,
+        headers=headers or None,
+    )
+
+
+async def _validation_error(_: Request, error: Exception) -> JSONResponse:
+    assert isinstance(error, RequestValidationError)  # noqa: S101
+    first = error.errors()[0]
+    # The location and reason only: the rejected input may hold prompts.
+    param = ".".join(str(part) for part in first["loc"] if part != "body") or None
+    message = f"Invalid request: {param or 'body'}: {first['msg']}"
+    return JSONResponse(error_body(422, "invalid_request", message, param), 422)
+
+
+def install_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(ApiError, _api_error)
+    app.add_exception_handler(RequestValidationError, _validation_error)

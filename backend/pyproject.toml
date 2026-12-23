@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "tomato-gateway"
 version = "0.1.0"
 description = "LLM gateway service for the Tomato AI Platform"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.168,<0.169",
     "uvicorn>=0.58,<0.59",
@@ -17,10 +17,12 @@ dependencies = [
     "alembic>=1.20,<2",
     "redis>=8.2,<9",
     "structlog>=26.1",
+    "openai>=3.74,<4",
+    "httpx2>=2.18",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=9.2", "pytest-asyncio>=1.5", "httpx2>=2.18", "ruff>=0.17", "mypy>=2.5"]
+dev = ["pytest>=9.2", "pytest-asyncio>=1.5", "httpx2>=2.18", "ruff>=0.17", "mypy>=2.5", "trustme>=1.2"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["gateway"]
@@ -34,7 +36,7 @@ asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "S"]
@@ -43,7 +45,7 @@ select = ["E", "F", "I", "UP", "B", "ASYNC", "S"]
 "tests/**" = ["S101", "S105", "S106"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.11"
 strict = true
 plugins = ["pydantic.mypy"]
 packages = ["gateway"]

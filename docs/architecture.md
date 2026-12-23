@@ -1,67 +1,23 @@
 # Architecture
 
-The competition requirements (M1-M8, G1-G3) are not yet recorded in this repository. Everything
-below marked "planned" is provisional until it has been checked against them.
+Tomato AI Platform is a unified LLM gateway and enterprise control plane built with FastAPI, SQLAlchemy 2 (`asyncpg`), Alembic, PostgreSQL + `pgvector`, Redis, and a React + TypeScript + Vite console.
 
-## Services
+## Request Lifecycle (`POST /v1/chat/completions`)
 
-| Service | Responsibility | Status |
-|---|---|---|
-| gateway | Request path: authentication, limits, routing, streaming | M0: health only |
-| migrate | One-off database migration job | M0 |
-| postgres (pgvector) | Durable data and vectors | M0 |
-| redis | Short-lived counters and cache | M0 |
-| control API | Keys, configuration, usage queries | Planned |
-| worker | Usage rollups, embeddings, evaluations | Planned |
-| dashboard (`frontend/`) | Operator UI | Planned |
+1. **Middleware:** `RequestContextMiddleware` assigns/validates `X-Request-ID` and emits structured JSON logs (omitting headers, queries, and bodies); `BodyLimitMiddleware` caps payloads at `TAP_MAX_REQUEST_BODY_BYTES` (default 1 MiB).
+2. **Authentication & Rate Limiting:** `authenticate` hashes `tap_<prefix>_<secret>` with `TAP_API_KEY_PEPPER` (HMAC-SHA256) and loads team policies (`rpm`, `budget_inr`, `token_budget`, `routing_policy`, `blocked_topics`, `guardrail_config`). `RedisRateLimiter` runs an atomic Lua sliding-window check per API key.
+3. **Routing:** `routed_candidates` / `ProviderRegistry.resolve` resolves explicit model names or `"auto"` across registered providers (`openai`, `groq`, `anthropic`, `gemini`, `mistral`) respecting team defaults, team policy (`cheapest`/`fastest`/`best`), global defaults, global policy, and `X-Tomato-Chaos`.
+4. **Guardrails (M5):** Enforces `blocked_topics`, runs heuristic prompt-injection checks, and redacts PII (email, phone, Aadhaar, PAN) *before* cache lookup or provider dispatch.
+5. **Semantic Cache (M4):** Non-streaming, non-tool requests check Redis exact match and PostgreSQL `pgvector` cosine similarity (guarded by literal-identifier equality and team isolation). Cache hits record zero-INR trace entries.
+6. **Budget Reservation & Resilient Execution (M3 + M2):** Reserves conservative INR/token headroom in PostgreSQL (`FOR UPDATE`), calls `ResilientExecutor` (attempt timeouts, request deadline, retries with jitter, `Retry-After`, per-process circuit breakers, fallback, client-disconnect cancellation), and settles usage attempts/requests with cancellation-shielded `best_effort` writes.
+7. **Output Validation (M5):** Validates `json_object` / `json_schema` responses and performs up to one automatic repair retry on schema failure.
 
-The control API is separate from the gateway so that management traffic and its permissions
-stay off the request path. A service gets a folder only when it has code.
+## Database Schema (Migrations `0001`–`0007`)
 
-```
-clients -> gateway -> LLM providers
-             |  \
-          Redis  PostgreSQL + pgvector <- control API <- dashboard
-                        ^
-                      worker
-```
-
-## Technology
-
-| Choice | Reason |
-|---|---|
-| Python, FastAPI | Async I/O suits a proxy that mostly waits on providers |
-| pydantic-settings | Validated configuration; secrets masked in output |
-| SQLAlchemy 2, asyncpg, Alembic | Async database access with versioned schema |
-| Redis | Shared state across gateway instances |
-| pgvector | Vector search without running another database |
-| structlog | One JSON object per log line |
-
-## Database
-
-M0 creates only the `vector` extension. Planned tables, each added by the module that uses it:
-`tenants`, `api_keys` (hashes only), `providers`, `models`, `routes`, `request_log`,
-`usage_rollups`, `budgets`, `semantic_cache`, `audit_log`.
-
-## API
-
-| Endpoint | Purpose |
-|---|---|
-| `GET /health/live` | Process is running; checks no dependencies |
-| `GET /health/ready` | 200 if PostgreSQL and Redis answer, otherwise 503 |
-| `GET /version` | Service name and version |
-
-Every response carries `X-Request-ID`. A safe incoming value is kept; otherwise one is made.
-Unhandled errors return `{"error": {"code": "internal_error", "request_id": "..."}}`.
-`/docs` and `/openapi.json` are disabled when `TAP_ENVIRONMENT=production`.
-
-Planned: OpenAI-compatible `/v1/chat/completions`, `/v1/models`, `/v1/embeddings` on the
-gateway, and `/admin/v1/*` on the control API.
-
-## Security rules
-
-- Secrets come from the environment; `.env` is ignored by Git.
-- Logs never include headers, query strings or bodies.
-- HTTP client loggers are limited to warnings because URLs can contain keys.
-- Compose publishes ports on `127.0.0.1` only.
-- M0 has no authentication. Do not expose it to a network.
+- `0001`: `vector` extension (`pgvector`).
+- `0002`: `teams`, `api_keys`.
+- `0003`: `teams.routing_policy` and mutual-exclusion check with defaults.
+- `0004`: `usage_requests`, `usage_attempts`.
+- `0005`: `teams.token_budget`, `teams.guardrail_config`, `budget_reservations`, `budget_events`.
+- `0006`: `semantic_cache` (`vector(128)`), `guardrail_events`, trace columns on `usage_requests`.
+- `0007`: `users`, `audit_logs`, `prompts`, `prompt_versions`, `eval_datasets`, `eval_runs`, `eval_results`, `provider_configs`, `refund_orders`.

@@ -2,6 +2,20 @@
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+
+# Local snapshots and archives
+m3-pre/
+phase5b-pre/
+*.orig
+*.zip
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
 
 # Python
 .venv/

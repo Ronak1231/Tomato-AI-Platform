@@ -47,7 +47,8 @@ def configure_logging(level: str) -> None:
         logger.handlers = []
         logger.propagate = True
     # HTTP clients log full URLs at INFO, and some providers put API keys in the URL.
-    for name in ("httpx", "httpx2", "httpcore"):
+    # The OpenAI SDK logs request bodies (prompts) at DEBUG.
+    for name in ("httpx", "httpx2", "httpcore", "openai"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
@@ -88,7 +89,16 @@ class RequestContextMiddleware:
             if status is not None:
                 raise  # the response has started, so it cannot be replaced
             response = JSONResponse(
-                {"error": {"code": "internal_error", "request_id": request_id}}, status_code=500
+                {
+                    "error": {
+                        "message": "Internal server error.",
+                        "type": "api_error",
+                        "param": None,
+                        "code": "internal_error",
+                        "request_id": request_id,
+                    }
+                },
+                status_code=500,
             )
             await response(scope, receive, send_with_id)
         finally:

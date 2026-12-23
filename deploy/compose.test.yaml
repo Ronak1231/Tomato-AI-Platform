@@ -1,0 +1,39 @@
+# Throwaway PostgreSQL and Redis for integration tests. Nothing is kept.
+# Run from the project root:
+#   docker compose -p tap-test -f deploy/compose.test.yaml up -d --wait
+#   docker compose -p tap-test -f deploy/compose.test.yaml down
+# Under any other project name the integration tests refuse to run.
+name: tap-test
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: tap_test_runner
+      POSTGRES_DB: tap_test
+      POSTGRES_PASSWORD: throwaway-pg
+      TAP_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - ./test-db-identity.sql:/docker-entrypoint-initdb.d/10-test-db-identity.sql:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "tap_test_runner", "-d", "tap_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "throwaway-redis", "--save", "", "--appendonly", "no"]
+    tmpfs:
+      - /data
+    ports:
+      - "127.0.0.1:56379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "throwaway-redis", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20

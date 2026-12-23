@@ -1,0 +1,59 @@
+services:
+  - type: web
+    name: tomato-ai-gateway
+    runtime: docker
+    dockerfilePath: ./deploy/gateway.Dockerfile
+    dockerContext: ./backend
+    plan: free
+    healthCheckPath: /health/live
+    envVars:
+      - key: TAP_ENVIRONMENT
+        value: production
+      - key: TAP_LOG_LEVEL
+        value: INFO
+      - key: TAP_DEPENDENCY_TIMEOUT_SECONDS
+        value: "10"
+      - key: TAP_POSTGRES_HOST
+        sync: false
+      - key: TAP_POSTGRES_PORT
+        value: "5432"
+      - key: TAP_POSTGRES_USER
+        sync: false
+      - key: TAP_POSTGRES_PASSWORD
+        sync: false
+      - key: TAP_POSTGRES_DB
+        sync: false
+      - key: TAP_REDIS_HOST
+        sync: false
+      - key: TAP_REDIS_PORT
+        value: "6379"
+      - key: TAP_REDIS_USERNAME
+        sync: false
+      - key: TAP_REDIS_PASSWORD
+        sync: false
+      - key: TAP_API_KEY_PEPPER
+        sync: false
+      - key: TAP_ADMIN_JWT_SECRET
+        sync: false
+      - key: TAP_CORS_ORIGINS
+        sync: false
+      - key: TAP_OPENAI_API_KEY
+        sync: false
+      - key: TAP_OPENAI_MODELS
+        sync: false
+      - key: TAP_GROQ_API_KEY
+        sync: false
+      - key: TAP_GROQ_MODELS
+        sync: false
+      - key: TAP_ANTHROPIC_API_KEY
+        sync: false
+      - key: TAP_ANTHROPIC_MODELS
+        sync: false
+      - key: TAP_GEMINI_API_KEY
+        sync: false
+      - key: TAP_GEMINI_MODELS
+        sync: false
+      - key: TAP_MISTRAL_API_KEY
+        sync: false
+      - key: TAP_MISTRAL_MODELS
+        sync: false

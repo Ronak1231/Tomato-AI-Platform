@@ -5,8 +5,9 @@ import asyncio
 from alembic import context
 from sqlalchemy import Connection
 
-from gateway.config import get_settings
+from gateway.config import Settings, get_settings
 from gateway.dependencies import create_engine
+from gateway.migration_guard import require_migration_allowed
 
 
 def run_migrations(connection: Connection) -> None:
@@ -15,8 +16,8 @@ def run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
-async def main() -> None:
-    engine = create_engine(get_settings())
+async def main(settings: Settings) -> None:
+    engine = create_engine(settings)
     async with engine.connect() as connection:
         await connection.run_sync(run_migrations)
     await engine.dispose()
@@ -24,4 +25,6 @@ async def main() -> None:
 
 if context.is_offline_mode():
     raise SystemExit("Offline (--sql) migrations are not supported.")
-asyncio.run(main())
+settings = get_settings()
+require_migration_allowed(settings.postgres_host)
+asyncio.run(main(settings))

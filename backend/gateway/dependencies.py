@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable
 
 import structlog
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -17,17 +19,30 @@ def create_engine(settings: Settings) -> AsyncEngine:
     return create_async_engine(
         settings.database_url(),
         pool_pre_ping=True,
-        connect_args={"timeout": settings.dependency_timeout_seconds},
+        hide_parameters=True,  # keeps values such as key hashes out of errors
+        connect_args={
+            "timeout": settings.dependency_timeout_seconds,
+            "ssl": settings.postgres_ssl(),
+        },
     )
 
 
 def create_redis(settings: Settings) -> Redis:
+    ca_file = settings.redis_ca_file
     return Redis(
         host=settings.redis_host,
         port=settings.redis_port,
+        username=settings.redis_username,
         password=settings.redis_password.get_secret_value(),
+        ssl=settings.use_redis_tls,
+        ssl_cert_reqs="required",
+        ssl_check_hostname=True,
+        ssl_ca_certs=str(ca_file) if ca_file else None,
         socket_connect_timeout=settings.dependency_timeout_seconds,
         socket_timeout=settings.dependency_timeout_seconds,
+        # One immediate retry covers a dropped idle connection. More would hide the
+        # real error (such as a bad certificate) behind a timeout.
+        retry=Retry(NoBackoff(), 1),
     )
 
 
