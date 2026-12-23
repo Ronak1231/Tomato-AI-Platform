@@ -171,4 +171,71 @@ describe("Tomato Control Plane Frontend", () => {
       expect(screen.getByText(/Sign in to Control Plane/i)).toBeInTheDocument();
     });
   });
+
+  it("shows env-configured demo login credentials and signs in with one click", async () => {
+    vi.stubEnv("VITE_DEMO_LOGIN_EMAIL", "judge-demo@tomato.ai");
+    vi.stubEnv("VITE_DEMO_LOGIN_PASSWORD", "JudgeDemoPass123!");
+    try {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/auth/status")) {
+          return new Response(JSON.stringify({ needs_bootstrap: false, bootstrap_enabled: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/auth/login")) {
+          return new Response(
+            JSON.stringify({
+              access_token: "jwt.demo.token",
+              user: {
+                id: "u-demo",
+                email: "judge-demo@tomato.ai",
+                name: "Demo Judge",
+                role: "admin",
+                team_id: null,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/admin/v1/overview")) {
+          return new Response(
+            JSON.stringify({
+              total_requests: 0,
+              succeeded_requests: 0,
+              failed_requests: 0,
+              success_rate: 0,
+              error_rate: 0,
+              cache_hits: 0,
+              cache_hit_ratio: 0,
+              fallback_count: 0,
+              guardrail_events: 0,
+              latency_p50_ms: 0,
+              latency_p95_ms: 0,
+              total_tokens: 0,
+              total_cost_inr: "0",
+              configured_budget_inr: "0",
+              provider_distribution: [],
+              team_breakdown: [],
+              recent_activity: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      });
+
+      render(<App />);
+      expect(await screen.findByText(/Evaluator Demo Login/i)).toBeInTheDocument();
+      expect(screen.getByText("judge-demo@tomato.ai")).toBeInTheDocument();
+      expect(screen.getByText("JudgeDemoPass123!")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: /Sign In with Demo Account/i }));
+      expect(await screen.findByText(/Platform Overview/i)).toBeInTheDocument();
+      expect(getStoredToken()).toBe("jwt.demo.token");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

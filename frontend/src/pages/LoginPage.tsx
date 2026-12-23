@@ -18,6 +18,25 @@ export function LoginPage() {
   }
 
   const showBootstrapForm = needsBootstrap && bootstrapEnabled;
+  const demoEmail = ((import.meta.env.VITE_DEMO_LOGIN_EMAIL as string | undefined) || "").trim();
+  const demoPassword = (import.meta.env.VITE_DEMO_LOGIN_PASSWORD as string | undefined) || "";
+  const hasDemoLogin = !showBootstrapForm && Boolean(demoEmail && demoPassword);
+
+  const handleDemoLogin = async () => {
+    if (!hasDemoLogin || submitting) return;
+    setEmail(demoEmail);
+    setPassword(demoPassword);
+    setError(null);
+    setSubmitting(true);
+    try {
+      await login(demoEmail, demoPassword);
+      navigate("/", { replace: true });
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : "Authentication failed.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -151,6 +170,38 @@ export function LoginPage() {
                 : "Sign In"}
           </button>
         </form>
+
+        {hasDemoLogin && (
+          <div
+            style={{
+              marginTop: 18,
+              padding: 12,
+              borderRadius: 8,
+              background: "var(--surface-muted, #f8fafc)",
+              border: "1px solid var(--border, #e2e8f0)",
+              fontSize: 12,
+            }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: 6 }}>Evaluator Demo Login</div>
+            <div style={{ color: "var(--text-muted)", marginBottom: 8, lineHeight: 1.5 }}>
+              <div>
+                Email: <code className="mono">{demoEmail}</code>
+              </div>
+              <div>
+                Password: <code className="mono">{demoPassword}</code>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ width: "100%" }}
+              onClick={handleDemoLogin}
+              disabled={submitting}
+            >
+              {submitting ? "Authenticating..." : "Sign In with Demo Account"}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
