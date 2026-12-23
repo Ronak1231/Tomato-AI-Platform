@@ -8,6 +8,7 @@ import {
   Database,
   FileCode2,
   FlaskConical,
+  GitBranch,
   LayoutDashboard,
   Settings as SettingsIcon,
   Shield,
@@ -124,6 +125,13 @@ const TAB_GUIDE = [
         icon: FlaskConical,
         summary:
           "Test prompt versions and models against evaluation datasets before releasing changes, comparing quality, latency, and cost.",
+      },
+      {
+        to: "/experiments",
+        title: "A/B & Shadow",
+        icon: GitBranch,
+        summary:
+          "Run A/B traffic-split routing experiments with winner promotion, mirror shadow requests asynchronously to candidate models, and test live MCP analytics queries.",
       },
       {
         to: "/refund-agent",

@@ -967,6 +967,22 @@ class RequestRecorder:
     def request_id(self) -> uuid.UUID:
         return self._record.id
 
+    @property
+    def final_provider(self) -> str:
+        return str(self._trace.get("provider") or self._record.provider or "")
+
+    @property
+    def final_model(self) -> str:
+        return str(self._trace.get("model") or self._record.model or "")
+
+    @property
+    def total_tokens(self) -> int:
+        return self._total_tokens
+
+    @property
+    def total_cost_inr(self) -> Decimal:
+        return self._total_cost_inr
+
     def set_trace(self, **kwargs: Any) -> None:
         self._trace.update(kwargs)
 

@@ -1,7 +1,9 @@
 """POST /v1/chat/completions."""
 
+import asyncio
 import json
 import re
+import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -21,6 +23,13 @@ from gateway.db import KeyRecord
 from gateway.disconnect import ClientDisconnected, run_until_disconnect
 from gateway.errors import ApiError, error_body
 from gateway.execution import PrimedStream, ResilientExecutor
+from gateway.experiments import (
+    AbAssignment,
+    AbObservation,
+    ExperimentStore,
+    execute_shadow_call,
+    pick_ab_assignment,
+)
 from gateway.guardrails import (
     GuardrailEventRecord,
     GuardrailStore,
@@ -178,15 +187,33 @@ async def chat_completions(
     settings: Settings = request.app.state.settings
     params = body.provider_params()
     needs_tools = uses_tools(params)
-    candidates = routed_candidates(registry, settings, key, body.model, needs_tools)
-    if candidates:
-        provider, model = candidates[0]
-    else:
-        provider, model = registry.resolve(
-            body.model, key.default_provider, key.default_model, settings
-        )
+    experiment_store: ExperimentStore | None = getattr(request.app.state, "experiment_store", None)
+    headers = getattr(request, "headers", {})
+    ab_assignment: AbAssignment | None = None
+    if experiment_store is not None and body.model.strip().lower() == "auto":
+        active_exp = await experiment_store.active_experiment_for_team(key.team_id)
+        if active_exp is not None:
+            sticky = body.user or headers.get("X-Tomato-Session")
+            picked = pick_ab_assignment(active_exp, sticky_key=sticky)
+            if registry.get(picked.provider) is not None:
+                ab_assignment = picked
+
+    ab_provider = registry.get(ab_assignment.provider) if ab_assignment is not None else None
+    if ab_assignment is not None and ab_provider is not None:
+        provider, model = ab_provider, ab_assignment.model
         fallbacks = registry.fallbacks(provider, model, needs_tools, settings)
         candidates = [(provider, model), *fallbacks]
+        rate_headers = {**rate_headers, "X-Tomato-AB-Variant": ab_assignment.variant}
+    else:
+        candidates = routed_candidates(registry, settings, key, body.model, needs_tools)
+        if candidates:
+            provider, model = candidates[0]
+        else:
+            provider, model = registry.resolve(
+                body.model, key.default_provider, key.default_model, settings
+            )
+            fallbacks = registry.fallbacks(provider, model, needs_tools, settings)
+            candidates = [(provider, model), *fallbacks]
     params = {**params, "model": model}
     include_usage = False
     if body.stream:
@@ -256,10 +283,9 @@ async def chat_completions(
 
     # M4 Semantic & Exact Cache (non-streaming, non-tool, non-chaos, non-dynamic requests).
     cache: SemanticCache | None = getattr(request.app.state, "cache", None)
-    headers = getattr(request, "headers", {})
     cache_control = headers.get("Cache-Control", "").lower()
     tomato_cache = headers.get("X-Tomato-Cache", "").lower()
-    dynamic_request = body.user is not None or pii_redacted
+    dynamic_request = body.user is not None or pii_redacted or ab_assignment is not None
     bypass_read = (
         excluded is not None
         or dynamic_request
@@ -429,6 +455,21 @@ async def chat_completions(
                 headers=rate_headers,
             )
             unowned.clear()
+            if ab_assignment is not None and experiment_store is not None:
+                await experiment_store.record_observation(
+                    AbObservation(
+                        experiment_id=ab_assignment.experiment.id,
+                        team_id=key.team_id,
+                        request_id=request_id,
+                        variant=ab_assignment.variant,
+                        provider=recorder.final_provider or provider.name,
+                        model=recorder.final_model or model,
+                        succeeded=True,
+                        latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                        total_tokens=0,
+                        cost_inr=Decimal(0),
+                    )
+                )
             return response
         completion = await run_until_disconnect(
             request.receive,
@@ -506,6 +547,21 @@ async def chat_completions(
         return Response(status_code=499)
     except ApiError as error:
         await recorder.finish("failed", {"error_code": error.code})
+        if ab_assignment is not None and experiment_store is not None:
+            await experiment_store.record_observation(
+                AbObservation(
+                    experiment_id=ab_assignment.experiment.id,
+                    team_id=key.team_id,
+                    request_id=request_id,
+                    variant=ab_assignment.variant,
+                    provider=recorder.final_provider or provider.name,
+                    model=recorder.final_model or model,
+                    succeeded=False,
+                    latency_ms=round((time.perf_counter() - started) * 1000, 2),
+                    total_tokens=recorder.total_tokens,
+                    cost_inr=recorder.total_cost_inr,
+                )
+            )
         if trace_processor is not None:
             trace_processor.enqueue(
                 {
@@ -521,6 +577,23 @@ async def chat_completions(
         for stream in unowned:
             await stream.close()
 
+    total_latency_ms = round((time.perf_counter() - started) * 1000, 2)
+    if ab_assignment is not None and experiment_store is not None:
+        await experiment_store.record_observation(
+            AbObservation(
+                experiment_id=ab_assignment.experiment.id,
+                team_id=key.team_id,
+                request_id=request_id,
+                variant=ab_assignment.variant,
+                provider=recorder.final_provider or provider.name,
+                model=recorder.final_model or model,
+                succeeded=True,
+                latency_ms=total_latency_ms,
+                total_tokens=recorder.total_tokens,
+                cost_inr=recorder.total_cost_inr,
+            )
+        )
+
     if trace_processor is not None:
         trace_processor.enqueue(
             {
@@ -528,10 +601,44 @@ async def chat_completions(
                 "request_id": request_id,
                 "ledger_request_id": str(recorder.request_id),
                 "status": "succeeded",
-                "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+                "latency_ms": total_latency_ms,
             }
         )
     payload = completion.model_dump(mode="json", exclude_unset=True)
+    if experiment_store is not None and excluded is None:
+        shadow_policy = await experiment_store.active_shadow_for_team(key.team_id)
+        final_prov = recorder.final_provider or provider.name
+        final_mod = recorder.final_model or model
+        if (
+            shadow_policy is not None
+            and secrets.randbelow(100) < shadow_policy.sample_rate_pct
+            and (shadow_policy.candidate_provider, shadow_policy.candidate_model)
+            != (final_prov, final_mod)
+            and registry.get(shadow_policy.candidate_provider) is not None
+        ):
+            primary_text = (
+                (completion.choices[0].message.content or "") if completion.choices else ""
+            )
+            tasks: set[asyncio.Task[None]] | None = getattr(request.app.state, "shadow_tasks", None)
+            shadow_task = asyncio.create_task(
+                execute_shadow_call(
+                    store=experiment_store,
+                    registry=registry,
+                    settings=settings,
+                    policy=shadow_policy,
+                    team_id=key.team_id,
+                    request_id=request_id,
+                    primary_provider=final_prov,
+                    primary_model=final_mod,
+                    primary_latency_ms=total_latency_ms,
+                    primary_cost_inr=recorder.total_cost_inr,
+                    primary_text=primary_text,
+                    params=params,
+                )
+            )
+            if tasks is not None:
+                tasks.add(shadow_task)
+                shadow_task.add_done_callback(tasks.discard)
     if cache_enabled and cache is not None and not bypass_write:
         ttl = int(key.guardrail_config.get("cache_ttl_seconds", settings.cache_ttl_seconds))
         await cache.store(

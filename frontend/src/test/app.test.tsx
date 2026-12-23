@@ -138,6 +138,46 @@ describe("Tomato Control Plane Frontend", () => {
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
+      if (url.endsWith("/admin/v1/experiments")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/shadow")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/shadow/report")) {
+        return new Response(
+          JSON.stringify({
+            total_runs: 0,
+            candidate_success_rate: 0,
+            avg_primary_latency_ms: 0,
+            avg_candidate_latency_ms: 0,
+            avg_similarity_score: 0,
+            total_primary_cost_inr: "0.0000",
+            total_candidate_cost_inr: "0.0000",
+            comparisons: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/mcp")) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              isError: false,
+              content: [{ type: "text", text: "Checkout spent the most at INR 14.2500" }],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
       return new Response("{}", { status: 404 });
     });
 
@@ -166,6 +206,11 @@ describe("Tomato Control Plane Frontend", () => {
     fireEvent.click(screen.getByRole("link", { name: /^About$/i }));
     expect(await screen.findByText(/About Tomato AI Platform/i)).toBeInTheDocument();
     expect(screen.getByText(/Why Tomato AI Platform Exists/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("link", { name: /^A\/B & Shadow$/i })[0]);
+    expect(await screen.findByText(/Start A\/B Routing Experiment/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Run MCP Tool/i }));
+    expect(await screen.findByText(/Checkout spent the most at INR 14\.2500/i)).toBeInTheDocument();
 
     // Simulate expired session on next navigation
     expireNext = true;

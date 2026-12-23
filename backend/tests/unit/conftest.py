@@ -5,6 +5,7 @@ from fakes import MemoryLedger
 
 from gateway.cache import MemorySemanticCache
 from gateway.control_auth import MemoryUserStore
+from gateway.experiments import MemoryExperimentStore
 from gateway.guardrails import MemoryGuardrailStore
 
 
@@ -47,6 +48,14 @@ def user_store(monkeypatch: pytest.MonkeyPatch) -> MemoryUserStore:
     """Every app built in a unit test uses an in-memory user store."""
     memory = MemoryUserStore()
     monkeypatch.setattr("gateway.main.SqlUserStore", lambda _: memory)
+    return memory
+
+
+@pytest.fixture(autouse=True)
+def experiment_store(monkeypatch: pytest.MonkeyPatch) -> MemoryExperimentStore:
+    """Every app built in a unit test uses an in-memory experiment & shadow store."""
+    memory = MemoryExperimentStore()
+    monkeypatch.setattr("gateway.main.SqlExperimentStore", lambda _: memory)
     return memory
 
 

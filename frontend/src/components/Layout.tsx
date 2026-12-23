@@ -9,6 +9,7 @@ import {
   ExternalLink,
   FileCode2,
   FlaskConical,
+  GitBranch,
   Info,
   LayoutDashboard,
   LogOut,
@@ -46,6 +47,7 @@ const NAV_GROUPS = [
     items: [
       { to: "/prompts", label: "Prompt Registry", icon: FileCode2 },
       { to: "/evaluations", label: "Evaluations", icon: FlaskConical },
+      { to: "/experiments", label: "A/B & Shadow", icon: GitBranch },
       { to: "/refund-agent", label: "Refund Agent", icon: Bot },
       { to: "/sample-app", label: "Sample Client App", icon: Sparkles },
       { to: "/settings", label: "Settings", icon: SettingsIcon },

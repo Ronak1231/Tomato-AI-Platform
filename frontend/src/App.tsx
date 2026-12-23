@@ -16,6 +16,7 @@ import { RefundAgentPage } from "./pages/RefundAgentPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AboutPage } from "./pages/AboutPage";
 import { SampleSitePage } from "./pages/SampleSitePage";
+import { ExperimentsPage } from "./pages/ExperimentsPage";
 
 function ProtectedRoutes() {
   const { user, loading } = useAuth();
@@ -41,6 +42,7 @@ function ProtectedRoutes() {
         <Route path="/guardrails" element={<GuardrailsPage />} />
         <Route path="/prompts" element={<PromptsPage />} />
         <Route path="/evaluations" element={<EvaluationsPage />} />
+        <Route path="/experiments" element={<ExperimentsPage />} />
         <Route path="/tracing" element={<TracingPage />} />
         <Route path="/refund-agent" element={<RefundAgentPage />} />
         <Route path="/settings" element={<SettingsPage />} />

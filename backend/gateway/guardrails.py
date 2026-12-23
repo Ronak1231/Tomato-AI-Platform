@@ -34,9 +34,29 @@ guardrail_events = sa.Table(
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
-_AADHAAR_RE = re.compile(r"(?<!\d)(?:\d{4}[\s-]?){2}\d{4}(?!\d)")
+_AADHAAR_RE = re.compile(r"(?<![0-9०-९])(?:[0-9०-९]{4}[\s-]?){2}[0-9०-९]{4}(?![0-9०-९])")
 _PHONE_RE = re.compile(
-    r"(?<!\d)(?:\+91[\s-]?)?[6-9]\d{9}(?!\d)|(?<!\d)\+\d{1,3}[\s-]?\d{3,5}[\s-]?\d{4,8}(?!\d)"
+    r"(?<![0-9०-९])(?:\+[0-9०-९]{2}[\s-]?)?[6-9६-९][0-9०-९]{9}(?![0-9०-९])"
+    r"|(?<![0-9०-९])\+[0-9०-९]{1,3}[\s-]?[0-9०-९]{3,5}[\s-]?[0-9०-९]{4,8}(?![0-9०-९])"
+)
+# Hindi & Hinglish PII patterns (names and addresses in Devanagari or romanized Hindi).
+_HINDI_NAME_RE = re.compile(
+    r"(?:मेरा\s+नाम|नाम\s*[:\-]|मैं)\s+([\u0900-\u097F]{2,20}(?:\s+[\u0900-\u097F]{2,20}){0,2})"
+    r"(?=\s+(?:है|हैं|बोल\s+रहा|बोल\s+रही|हूँ|हूं)|\s*[।,.!?]|$)"
+)
+_HINGLISH_NAME_RE = re.compile(
+    r"\b(?:mera\s+naam|my\s+name\s+is)\s+([A-Za-z]{2,20}(?:\s+[A-Za-z]{2,20}){0,2})"
+    r"(?=\s+(?:hai|h|he|from|speaking)\b|[,.!?]|$)",
+    re.IGNORECASE,
+)
+_HINDI_ADDRESS_RE = re.compile(
+    r"(?:(?:मेरा\s+)?पता\s*[:\-]?\s*[^\n।!?]{4,100}"
+    r"|(?:मकान|घर|फ्लैट)\s*(?:नंबर|नं\.?|सं\.?)\s*[^\n।!?]{2,80}"
+    r"|पिन\s*(?:कोड)?\s*[:\-]?\s*[0-9०-९]{6})"
+)
+_HINGLISH_ADDRESS_RE = re.compile(
+    r"\b(?:mera\s+pata|pata\s*[:\-]|pin\s*code\s*[:\-]?)\s*(?:hai\s+)?[A-Za-z0-9०-९,./\-\s]{4,90}",
+    re.IGNORECASE,
 )
 
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -67,7 +87,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def redact_pii(text: str) -> tuple[str, list[str]]:
-    """Replaces emails, PAN, Aadhaar, and phone numbers. Returns redacted text and types."""
+    """Replaces emails, PAN, Aadhaar, phones, and Hindi/Hinglish names & addresses."""
     found: list[str] = []
     out = text
     for kind, pattern, placeholder in (
@@ -80,6 +100,23 @@ def redact_pii(text: str) -> tuple[str, list[str]]:
         if count > 0:
             found.append(kind)
             out = updated
+
+    for name_re in (_HINDI_NAME_RE, _HINGLISH_NAME_RE):
+        if name_re.search(out):
+            if "name" not in found:
+                found.append("name")
+            out = name_re.sub(
+                lambda m: m.group(0).replace(m.group(1), "[NAME_REDACTED]"),
+                out,
+            )
+
+    for addr_re in (_HINDI_ADDRESS_RE, _HINGLISH_ADDRESS_RE):
+        updated, count = addr_re.subn("[ADDRESS_REDACTED]", out)
+        if count > 0:
+            if "address" not in found:
+                found.append("address")
+            out = updated
+
     return out, found
 
 

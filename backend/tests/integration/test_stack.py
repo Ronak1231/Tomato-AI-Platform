@@ -41,7 +41,7 @@ def test_migration_is_repeatable_and_enables_pgvector(live_settings: Settings) -
     config = Config(str(ALEMBIC_INI))
     command.upgrade(config, "head")
     command.upgrade(config, "head")
-    assert asyncio.run(scalar(live_settings, "SELECT version_num FROM alembic_version")) == "0008"
+    assert asyncio.run(scalar(live_settings, "SELECT version_num FROM alembic_version")) == "0009"
     distance = asyncio.run(scalar(live_settings, "SELECT '[1,0]'::vector <=> '[0,1]'::vector"))
     assert distance == 1.0
 

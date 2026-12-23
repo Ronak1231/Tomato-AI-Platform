@@ -29,12 +29,33 @@ Render FastAPI Gateway  <---  Vercel React/TS Console (/api/auth/*, /admin/v1/*)
 - **Multi-Provider Routing & Resilience (M1–M2):** 5 providers (`openai`, `groq`, `anthropic`, `gemini`, `mistral`), global & per-team routing policies (`cheapest`, `fastest`, `best`), fallback chains, retries with jitter, `Retry-After`, per-process circuit breakers, client disconnect cancellation, and `X-Tomato-Chaos: fail-provider=<name>`.
 - **Usage Ledger, Budgets & Rate Limiting (M3):** Logical request + attempt ledger (`usage_requests`, `usage_attempts`), INR pricing snapshots, atomic monthly INR & token reservations with expiry reaping, Redis Lua sliding-window per-key RPM (`429` + `Retry-After`).
 - **Semantic Caching (M4):** Team-isolated Redis exact match + PostgreSQL pgvector cosine similarity cache with literal-identifier mismatch protection, TTL, bypass headers (`Cache-Control: no-cache`, `X-Tomato-Cache: bypass`), and zero-cost cache hit accounting.
-- **Guardrails & Security (M5):** Pre-provider PII redaction (email, phone, Aadhaar, PAN), blocked topics, heuristic prompt-injection checks, JSON Schema output validation with 1 automatic repair retry, and `guardrail_events` logging.
+- **Guardrails & Security (M5 + Hindi PII):** Pre-provider PII redaction (email, phone, Aadhaar, PAN, plus Devanagari/Hindi & Hinglish names, addresses, and Devanagari digits), blocked topics, heuristic prompt-injection checks, JSON Schema output validation with 1 automatic repair retry, and `guardrail_events` logging.
 - **Observability & Tracing (M6):** Request/attempt traces, p50/p95 latency, error/fallback/cache metrics, async background `TraceProcessor`, and `X-Request-ID` correlation.
 - **Prompt Registry & Evaluations (M7):** Versioned templates with `{{variable}}` extraction, publish/rollback, golden datasets, and model/version evaluation runs.
 - **Control Plane & RBAC (M8):** Scrypt password hashing, HMAC-SHA256 JWT sessions, `admin` & `team_user` roles, team/key management & rotation, provider catalog, and administrative audit logs.
 - **Reference Refund-Resolution Agent (M9):** Mock orders database (`refund_orders`) and tool-calling agent (`lookup_order`, `check_refund_policy`, `issue_refund`, `escalate_ticket`) routing exclusively through Tomato Gateway.
-- **Enterprise Frontend (`frontend/`):** React 18 + TypeScript + Vite console covering Overview, Teams & Keys, Providers & Models, Usage & Analytics, Budgets, Semantic Cache, Guardrails, Prompt Registry, Evaluations, Request Traces, Refund Agent, and Settings.
+- **Shadow Traffic & A/B Routing (`gateway/experiments.py`):** Non-blocking candidate model mirroring (`/admin/v1/shadow`, `/admin/v1/shadow/report`) with response similarity & latency comparison, plus live A/B traffic splitting on `"model": "auto"` (`/admin/v1/experiments`) with p95 latency, error-rate, cost metrics, and one-click winner promotion.
+- **MCP Server (`gateway/mcp_server.py`):** JSON-RPC 2.0 MCP tools (`top_spending_team`, `team_spend_summary`, `provider_usage_breakdown`) exposed via authenticated `POST /mcp` and stdio (`python -m gateway.mcp_server`), answering timezone-aware analytics such as *"Which team spent the most yesterday?"*.
+- **Enterprise Frontend (`frontend/`):** React 18 + TypeScript + Vite console covering Overview, Teams & Keys, Providers & Models, Usage & Analytics, Budgets, Semantic Cache, Guardrails, Prompt Registry, Evaluations, A/B & Shadow (+ MCP Tester), Request Traces, Refund Agent, Settings, About, and a standalone Sample Client App (`/sample-app`).
+
+---
+
+## Load Test (G2 — 50 Concurrent SSE Streams)
+
+Reproducible benchmark executed via [load_test_streams.py](scripts/load_test_streams.py) against an isolated loopback `uvicorn` worker over HTTP/1.1 keep-alive (measuring end-to-end client stream latency minus simulated upstream provider time):
+
+| Scenario | Concurrency | Success / Failed | Throughput | Gateway Overhead p50 | Gateway Overhead p95 | Gateway Overhead p99 | Provider Avg |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **50 Concurrent Active SSE Streams** (`450ms` staggered arrival, `500ms` simulated upstream stream) | 50 | 50 / 0 | 51.94 req/s | **14.81 ms** | **19.12 ms** | **21.16 ms** | 502.76 ms |
+| **50 Simultaneous Burst** (`t=0` thundering herd, `0ms` upstream, 1 Python worker) | 50 | 50 / 0 | 212.78 req/s | 153.55 ms | 232.07 ms | 233.18 ms | 0.00 ms |
+
+Reproduce locally:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\load_test_streams.py
+```
+
+*(In single-worker burst mode at `t=0`, single-process Python CPU queueing across 50 simultaneous SSE handshakes sums to ~`235 ms` wall time / `4.7 ms` per request; multi-worker deployments scale horizontally via `WEB_CONCURRENCY >= 4`.)*
 
 ---
 
