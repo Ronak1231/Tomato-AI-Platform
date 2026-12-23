@@ -163,9 +163,13 @@ describe("Tomato Control Plane Frontend", () => {
     expect(await screen.findByText(/Create Team & Issue Key/i)).toBeInTheDocument();
     expect(await screen.findByText(/checkout-1a2b/i)).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("link", { name: /^About$/i }));
+    expect(await screen.findByText(/About Tomato AI Platform/i)).toBeInTheDocument();
+    expect(screen.getByText(/Why Tomato AI Platform Exists/i)).toBeInTheDocument();
+
     // Simulate expired session on next navigation
     expireNext = true;
-    fireEvent.click(screen.getByRole("link", { name: /Providers & Models/i }));
+    fireEvent.click(screen.getAllByRole("link", { name: /Providers & Models/i })[0]);
     await waitFor(() => {
       expect(getStoredToken()).toBeNull();
       expect(screen.getByText(/Sign in to Control Plane/i)).toBeInTheDocument();

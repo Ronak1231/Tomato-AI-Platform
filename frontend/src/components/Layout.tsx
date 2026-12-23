@@ -8,6 +8,7 @@ import {
   Database,
   FileCode2,
   FlaskConical,
+  Info,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -45,6 +46,7 @@ const NAV_GROUPS = [
       { to: "/evaluations", label: "Evaluations", icon: FlaskConical },
       { to: "/refund-agent", label: "Refund Agent", icon: Bot },
       { to: "/settings", label: "Settings", icon: SettingsIcon },
+      { to: "/about", label: "About", icon: Info },
     ],
   },
 ];
