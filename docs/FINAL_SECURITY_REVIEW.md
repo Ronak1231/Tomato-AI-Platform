@@ -1,35 +1,73 @@
 # Final Security Review — Tomato AI Platform
 
-**Review date:** 2026-12-23  
-**Scope:** Backend (`backend/gateway/`, `backend/migrations/`), Frontend (`frontend/src/`), Deployment (`deploy/`, `render.yaml`, `frontend/vercel.json`, `.github/workflows/ci.yml`), Environment configuration.
+**Review date:** 2026-12-23
+**Status:** Not acceptable for a public deployment until the Critical and High findings are fixed.
+**Method:** static source review only. Nothing was executed against the application, no dependency scan was done, and `.env` was not opened. The previous version of this document is kept as `FINAL_SECURITY_REVIEW.antigravity.md`.
+**Full audit:** [FINAL_IMPLEMENTATION_AUDIT.md](FINAL_IMPLEMENTATION_AUDIT.md)
 
----
+## Critical
 
-## 1. Security Controls Implemented & Verified
+**S-C1 — Evaluation data crosses team boundaries.** `GET /admin/v1/evaluations/runs` and `/runs/{run_id}` return all runs, inputs' expected answers and model outputs to any signed-in user. `POST /runs` checks neither dataset nor prompt ownership, so a team user can run another team's dataset or prompt by ID. (`gateway/prompts.py`)
+*Fix:* scope every query by team, record the owning team on each run, add negative tests with two teams.
 
-| Domain | Implementation | Verification / Notes |
-|---|---|---|
-| **Gateway API-Key Storage** | `tap_<12-hex-prefix>_<secret>` hashed with HMAC-SHA256 (`TAP_API_KEY_PEPPER`, ≥ 32 chars). Constant-time comparison (`hmac.compare_digest`). | Unit & integration tested; plaintext key returned only at creation/rotation. |
-| **Control-Plane Password Hashing** | `hashlib.scrypt` (`n=16384, r=8, p=1`) with per-user 16-byte random salt (`scrypt$...`). | Unit tested (`test_password_hashing_and_jwt_roundtrip`). |
-| **Session Tokens & RBAC** | HMAC-SHA256 signed JWTs (`HS256`) with expiry validation; `admin` vs `team_user` roles enforced via `require_admin` and `resolve_team_scope`. | Team users cannot create teams, view other teams, create users, or read audit logs. |
-| **Browser Storage & Secrets** | Session JWT stored in `sessionStorage` (cleared on logout and 401); provider API keys, DB passwords, Redis passwords, and peppers are never exposed to `VITE_*` or `/admin/v1/providers`. | Verified in frontend code & `/admin/v1/providers` response schema. |
-| **CORS** | Explicit `TAP_CORS_ORIGINS` allowlist in production (`CORSMiddleware`); dev-only localhost fallback when `TAP_ENVIRONMENT != "production"`. | Configured in `gateway/main.py` and `render.yaml`. |
-| **SQL Injection** | Parameterized SQLAlchemy Core queries throughout; pgvector literals passed as bind parameters (`CAST(:vec AS vector(128))`). | Verified across all `Sql*Store` modules. |
-| **Input & Body Size Limits** | Strict Pydantic `extra="forbid"` models; `BodyLimitMiddleware` enforces `TAP_MAX_REQUEST_BODY_BYTES` (default 1 MiB) before parsing JSON. | Tested in `test_hardening.py`. |
-| **SSRF & Transport Security** | Remote provider base URLs must use `https://` (`http://` allowed only on loopback). Remote PostgreSQL and Redis hosts enforce TLS with certificate & hostname verification. | Tested in `test_hardening.py`, `test_tls.py`, `test_stack.py`. |
-| **Rate Limiting & Budgets** | Atomic Redis Lua sliding-window RPM per API key (`429` + `Retry-After`) with configurable `open`/`closed` Redis fail mode; atomic PostgreSQL `FOR UPDATE` monthly INR/token reservations with expiry reaping. | Tested in `test_budgets_ratelimit.py` and `test_usage_store.py`. |
-| **Guardrails (M5)** | Pre-provider PII redaction (email, phone, Aadhaar, PAN), blocked topics enforcement, heuristic prompt-injection controls (`flag` or `block`), JSON Schema output validation with 1 repair retry. | Tested in `test_guardrails_cache_providers.py`. |
-| **Semantic Cache Isolation (M4)** | Cache keys partitioned by `team_id`, `model`, `response_format`, and redacted messages; literal-identifier equality guard prevents `order 101` vs `order 102` cross-hits. | Tested in `test_guardrails_cache_providers.py`. |
-| **Logging & Error Sanitization** | `structlog` JSON logs omit headers, query strings, and request bodies; `httpx`/`openai` loggers capped at `WARNING`; `ApiError` & `RequestValidationError` never echo provider errors or stack traces. | Tested in `test_logging.py`, `test_m1.py`. |
-| **Migration Safety** | `gateway/migration_guard.py` blocks Alembic against any remote host unless `TAP_ALLOW_REMOTE_MIGRATION` matches `TAP_POSTGRES_HOST` in the shell environment (never `.env`). | Tested in `test_migration_guard.py`. |
+**S-C2 — Open admin bootstrap.** `POST /api/auth/bootstrap` lets the first caller create the administrator. `render.yaml` defines no `TAP_ADMIN_BOOTSTRAP_*` variables, and concurrent calls may race.
+*Fix:* require a one-time secret or create the admin from the environment or CLI; make creation atomic.
 
----
+## High
 
-## 2. Residual Risks & Operational Requirements
+**S-H1 — Unmetered provider spend.** Evaluation runs and `/v1/embeddings` bypass budgets, the ledger, rate limits and guardrails. Any team user can start runs of up to 200 items × 10 models × several versions.
 
-1. **Prompt Injection Is Risk-Reduced, Not Eliminated:** Heuristic pattern detection (`gateway/guardrails.py`) catches common override/exfiltration phrasing (`ignore previous instructions`, `<|im_start|>system`, etc.), but novel adversarial jailbreaks cannot be 100% eliminated at the proxy layer. Teams handling high-risk actions should pair guardrails with least-privilege tool checks (as demonstrated in `gateway/refund_agent.py` where `issue_refund` enforces server-side INR caps and delivery windows).
-2. **Per-Process Circuit Breakers:** `CircuitBreakers` state lives in memory per gateway worker. With multiple Render instances, each instance opens/closes its own breaker independently.
-3. **Evaluation Hooks (`TAP_EVAL_HOOKS_ENABLED`):** Must remain `false` in production unless explicitly conducting unauthenticated grader evaluations with `TAP_EVAL_HOOKS_ALLOW_PRODUCTION=true`.
-4. **Control-Plane JWT Storage:** Storing JWTs in `sessionStorage` protects against persistence across browser sessions, while remaining exposed to XSS if third-party scripts were introduced; keep CSP strict and dependencies audited.
-5. **Untracked Local Archives:** `tomato-ai-platform.zip`, `m3-pre/`, `phase5b-pre/`, and `logs/` remain in the local workspace and are excluded via `.gitignore`. Do not force-add them to Git.
-6. **Live Integration & Dependency Audit:** Local machine lacks Docker; Alembic migrations `0001`–`0007` and integration tests must run in GitHub Actions CI (`deploy/compose.test.yaml`) and against a separate development Neon project before production migration.
+**S-H2 — Team users can alter global prompts.** For prompts with no team, the add-version and publish routes perform no role check.
+
+**S-H3 — Refund agent trusts the model.** The model supplies `order_id`, unbound to the requested order, so injected text can act on other orders. `issue_refund` enforces the ₹2,000 cap and 14-day window but not the partial-refund cap. `escalate_ticket` can overwrite `refunded`, allowing a second refund. Rows are not locked. Any user can run or reset the demo.
+
+**S-H4 — Key controls can be bypassed.** Team users can create unlimited keys, each with its own RPM window. Rotating a revoked key creates a new active key, undoing an administrator's revocation.
+
+**S-H5 — PII protection gaps.** Tool-call arguments, embeddings input and evaluation input are not redacted. Two requests that differ only in an email address redact to the same text and share a cached answer within a team.
+
+**S-H6 — Budgets fail open.** Unpriced models and calls with unknown usage accrue no cost. See C4 in the audit.
+
+## Medium
+
+- **S-M1:** no login rate limit or lockout.
+- **S-M2:** logout does not revoke tokens; lifetime is 24 hours; the token sits in `sessionStorage`.
+- **S-M3:** the Redis rate limit fails open by default; `/v1/embeddings`, `/v1/models` and `/v1/usage` are not limited.
+- **S-M4:** prompt injection is flag-only by default; output checks cover JSON schema only and are skipped for streams.
+- **S-M5:** `/api/eval/team` is unauthenticated when enabled and creates teams with no RPM or budget by default. It is off by default; production needs a second flag and limits creation to 10 per minute per process.
+- **S-M6:** if the admin JWT secret is unset, it is derived from the API-key pepper.
+
+## Low
+
+- **S-L1:** provider base URLs are visible to team users (API keys are not returned).
+- **S-L2:** the Aadhaar pattern redacts any 12-digit number.
+- **S-L3:** the container base image is not pinned by digest.
+- **S-L4:** synchronous password verification blocks the event loop.
+
+## Controls that read as sound (not tested)
+
+- API keys stored as HMAC-SHA256 with a pepper and compared in constant time; plaintext shown only at creation or rotation.
+- Passwords hashed with salted scrypt.
+- Database access uses bound parameters.
+- Request body size limit and strict request models.
+- TLS required for remote PostgreSQL and Redis; HTTPS required for remote providers.
+- Logs omit headers and bodies; provider errors are not echoed.
+- Alembic is blocked against remote hosts without an explicit shell variable.
+- Container runs as non-root.
+- No server secret found in frontend source.
+
+## Corrections to the previous review
+
+| Earlier statement | What the code shows |
+|---|---|
+| Team users cannot view other teams | Evaluation routes expose other teams' data (S-C1) |
+| Semantic cache partitioned by `response_format` and messages | Only the exact path is; the semantic path filters team and model |
+| JSON-schema validation with one repair retry is tested | The test uses a fake ledger; the real schema rejects the retry |
+| `issue_refund` enforces server-side INR caps | Not the partial-refund cap, and the order is not bound (S-H3) |
+
+## Not assessed
+
+Dependency vulnerabilities, live penetration testing, deployed headers and CORS, database role permissions, Redis server configuration, the built frontend bundle, and Git history for committed secrets.
+
+## Residual risk
+
+Heuristic injection detection cannot stop all attacks. Tool actions must be authorised server-side regardless of model output.

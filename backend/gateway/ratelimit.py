@@ -1,4 +1,4 @@
-"""Atomic sliding-window rate limiting backed by Redis (with safe failure handling)."""
+"""Atomic sliding-window rate limiting backed by Redis with endpoint-aware failure modes."""
 
 import asyncio
 import math
@@ -16,13 +16,9 @@ from gateway.config import Settings
 from gateway.db import KeyRecord
 from gateway.errors import ApiError
 
+FailurePolicy = Literal["closed", "degraded_local", "open"]
+
 # Atomic sliding-window check-and-record in Redis sorted sets.
-# KEYS[1] = sorted set key
-# ARGV[1] = current timestamp in ms
-# ARGV[2] = window size in ms
-# ARGV[3] = limit (requests per window)
-# ARGV[4] = unique member id
-# Returns {allowed (1|0), remaining, retry_after_ms}
 _SLIDING_WINDOW_LUA = """
 local key = KEYS[1]
 local now = tonumber(ARGV[1])
@@ -55,26 +51,109 @@ class RateLimitResult:
     limit: int
     remaining: int
     retry_after_seconds: int
+    mode: Literal["redis", "degraded_local", "fail_open"] = "redis"
 
 
 class RateLimiter(Protocol):
-    async def check(self, key: str, limit: int, window_seconds: int = 60) -> RateLimitResult: ...
+    async def check(
+        self,
+        key: str,
+        limit: int,
+        window_seconds: int = 60,
+        *,
+        fail_policy: FailurePolicy | None = None,
+    ) -> RateLimitResult: ...
+    async def is_blocked(self, key: str, limit: int, window_seconds: int = 60) -> int: ...
+
+
+class MemoryRateLimiter:
+    """In-process sliding-window rate limiter for unit tests and Redis-degraded fallback."""
+
+    def __init__(self, clock: Any = time.monotonic) -> None:
+        self._clock = clock
+        self._windows: dict[str, deque[float]] = {}
+
+    async def is_blocked(self, key: str, limit: int, window_seconds: int = 60) -> int:
+        now = float(self._clock())
+        window = self._windows.get(key)
+        if not window:
+            return 0
+        cutoff = now - window_seconds
+        while window and window[0] <= cutoff:
+            window.popleft()
+        if len(window) >= limit:
+            return max(1, math.ceil((window[0] + window_seconds) - now))
+        return 0
+
+    async def check(
+        self,
+        key: str,
+        limit: int,
+        window_seconds: int = 60,
+        *,
+        fail_policy: FailurePolicy | None = None,
+    ) -> RateLimitResult:
+        del fail_policy
+        now = float(self._clock())
+        window = self._windows.setdefault(key, deque())
+        cutoff = now - window_seconds
+        while window and window[0] <= cutoff:
+            window.popleft()
+        if len(window) >= limit:
+            retry_after = max(1, math.ceil((window[0] + window_seconds) - now))
+            return RateLimitResult(False, limit, 0, retry_after, mode="degraded_local")
+        window.append(now)
+        return RateLimitResult(True, limit, limit - len(window), 0, mode="degraded_local")
 
 
 class RedisRateLimiter:
-    """Atomic sliding-window rate limiter using Redis sorted sets."""
+    """Atomic sliding-window rate limiter using Redis sorted sets.
+
+    When Redis is unavailable:
+    - 'closed': returns HTTP 503.
+    - 'degraded_local': enforces a tight per-process emergency cap so expensive/auth
+      endpoints cannot become silently unrestricted.
+    - 'open': allows low-risk traffic through.
+    """
 
     def __init__(
         self,
         redis: Redis,
         timeout_seconds: float = 2.0,
         fail_mode: Literal["open", "closed"] = "open",
+        degraded_cap: int = 20,
     ) -> None:
         self.redis = redis
         self.timeout_seconds = timeout_seconds
         self.fail_mode = fail_mode
+        self.degraded_cap = degraded_cap
+        self._emergency = MemoryRateLimiter()
 
-    async def check(self, key: str, limit: int, window_seconds: int = 60) -> RateLimitResult:
+    async def is_blocked(self, key: str, limit: int, window_seconds: int = 60) -> int:
+        now_ms = int(time.time() * 1000)
+        cutoff = now_ms - (window_seconds * 1000)
+        try:
+            async with asyncio.timeout(self.timeout_seconds):
+                await self.redis.zremrangebyscore(f"tap:rl:{key}", "-inf", cutoff)
+                count = int(await self.redis.zcard(f"tap:rl:{key}"))
+                if count >= limit:
+                    oldest = await self.redis.zrange(f"tap:rl:{key}", 0, 0, withscores=True)
+                    if oldest:
+                        retry_ms = max(1000, int(oldest[0][1]) + window_seconds * 1000 - now_ms)
+                        return math.ceil(retry_ms / 1000)
+                    return window_seconds
+                return 0
+        except Exception:
+            return await self._emergency.is_blocked(f"em:{key}", limit, window_seconds)
+
+    async def check(
+        self,
+        key: str,
+        limit: int,
+        window_seconds: int = 60,
+        *,
+        fail_policy: FailurePolicy | None = None,
+    ) -> RateLimitResult:
         now_ms = int(time.time() * 1000)
         window_ms = window_seconds * 1000
         member = f"{now_ms}:{uuid.uuid4().hex[:12]}"
@@ -93,41 +172,35 @@ class RedisRateLimiter:
             remaining = max(0, int(raw[1]))
             retry_ms = int(raw[2])
             retry_after = max(1, math.ceil(retry_ms / 1000)) if not allowed else 0
-            return RateLimitResult(allowed, limit, remaining, retry_after)
+            return RateLimitResult(allowed, limit, remaining, retry_after, mode="redis")
         except Exception as error:
+            effective: FailurePolicy = (
+                "closed"
+                if self.fail_mode == "closed" and fail_policy != "open"
+                else (fail_policy or "degraded_local")
+            )
             structlog.get_logger("gateway.ratelimit").warning(
                 "rate_limit_redis_unavailable",
                 error_type=type(error).__name__,
-                fail_mode=self.fail_mode,
+                effective_policy=effective,
             )
-            if self.fail_mode == "closed":
+            if effective == "closed":
                 raise ApiError(
                     503, "rate_limiter_unavailable", "Rate limiting service is unavailable."
                 ) from None
-            return RateLimitResult(True, limit, limit, 0)
+            if effective == "degraded_local":
+                capped = max(1, min(limit, self.degraded_cap))
+                return await self._emergency.check(f"em:{key}", capped, window_seconds)
+            return RateLimitResult(True, limit, limit, 0, mode="fail_open")
 
 
-class MemoryRateLimiter:
-    """In-process sliding-window rate limiter for unit tests."""
-
-    def __init__(self, clock: Any = time.monotonic) -> None:
-        self._clock = clock
-        self._windows: dict[str, deque[float]] = {}
-
-    async def check(self, key: str, limit: int, window_seconds: int = 60) -> RateLimitResult:
-        now = float(self._clock())
-        window = self._windows.setdefault(key, deque())
-        cutoff = now - window_seconds
-        while window and window[0] <= cutoff:
-            window.popleft()
-        if len(window) >= limit:
-            retry_after = max(1, math.ceil((window[0] + window_seconds) - now))
-            return RateLimitResult(False, limit, 0, retry_after)
-        window.append(now)
-        return RateLimitResult(True, limit, limit - len(window), 0)
-
-
-async def enforce_rate_limit(request: Request, key: KeyRecord) -> dict[str, str]:
+async def enforce_rate_limit(
+    request: Request,
+    key: KeyRecord,
+    *,
+    scope: str = "gateway",
+    fail_policy: FailurePolicy = "degraded_local",
+) -> dict[str, str]:
     """Enforces per-API-key RPM if configured on the team or globally. Returns response headers."""
     settings: Settings = request.app.state.settings
     limit = key.rpm if key.rpm is not None else settings.default_rpm
@@ -136,19 +209,24 @@ async def enforce_rate_limit(request: Request, key: KeyRecord) -> dict[str, str]
     limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
     if limiter is None:
         return {}
-    result = await limiter.check(f"key:{key.key_id}", limit, window_seconds=60)
+    rl_key = f"key:{key.key_id}" if scope == "gateway" else f"{scope}:{key.key_id}"
+    result = await limiter.check(rl_key, limit, window_seconds=60, fail_policy=fail_policy)
     if not result.allowed:
         raise ApiError(
             429,
             "rate_limit_exceeded",
-            f"Rate limit of {limit} requests per minute exceeded.",
+            f"Rate limit of {result.limit} requests per minute exceeded.",
             headers={
                 "Retry-After": str(result.retry_after_seconds),
                 "X-RateLimit-Limit": str(result.limit),
                 "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Mode": result.mode,
             },
         )
-    return {
+    headers = {
         "X-RateLimit-Limit": str(result.limit),
         "X-RateLimit-Remaining": str(result.remaining),
     }
+    if result.mode != "redis":
+        headers["X-RateLimit-Mode"] = result.mode
+    return headers

@@ -35,7 +35,21 @@ services:
         sync: false
       - key: TAP_ADMIN_JWT_SECRET
         sync: false
+      - key: TAP_ADMIN_BOOTSTRAP_TOKEN
+        sync: false
       - key: TAP_CORS_ORIGINS
+        sync: false
+      - key: TAP_CACHE_SEMANTIC_ENABLED
+        value: "false"
+      - key: TAP_DEFAULT_PROVIDER
+        sync: false
+      - key: TAP_DEFAULT_MODEL
+        sync: false
+      - key: TAP_FALLBACK_MODELS
+        sync: false
+      - key: TAP_ROUTING_POLICY
+        sync: false
+      - key: TAP_ROUTE_CATALOG
         sync: false
       - key: TAP_OPENAI_API_KEY
         sync: false

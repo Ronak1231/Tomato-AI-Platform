@@ -15,12 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from gateway.auth import generate_key, hash_key, require_pepper
 from gateway.cache import SemanticCache
-from gateway.config import KNOWN_PROVIDERS, ProviderName, Settings
+from gateway.config import KNOWN_PROVIDERS, ProviderName, RouteCatalogEntry, Settings
 from gateway.control_auth import (
     Role,
     UserRecord,
     UserStore,
-    hash_password,
+    hash_password_async,
     require_admin,
     require_user,
     resolve_team_scope,
@@ -28,7 +28,7 @@ from gateway.control_auth import (
 from gateway.db import api_keys, metadata, teams
 from gateway.errors import ApiError
 from gateway.guardrails import guardrail_events
-from gateway.providers import ProviderRegistry
+from gateway.providers import ProviderRegistry, apply_provider_overrides
 from gateway.routing import RoutingPolicy
 from gateway.usage import budget_events, budget_month, usage_attempts
 
@@ -484,6 +484,8 @@ async def rotate_team_key(
         )
         if old is None:
             raise ApiError(404, "key_not_found", "API key not found.")
+        if not old["is_active"]:
+            raise ApiError(400, "key_revoked", "Cannot rotate a revoked API key.")
         await conn.execute(api_keys.update().where(api_keys.c.id == key_id).values(is_active=False))
         await conn.execute(
             api_keys.insert().values(
@@ -591,6 +593,26 @@ async def update_provider_config(
     request: Request,
     admin: Annotated[UserRecord, Depends(require_admin)],
 ) -> dict[str, Any]:
+    settings: Settings = request.app.state.settings
+    validated_url: str | None = None
+    if body.base_url:
+        try:
+            validated_url = Settings.remote_providers_require_https(body.base_url)
+        except ValueError as err:
+            raise ApiError(400, "invalid_provider_url", str(err)) from None
+
+    validated_catalog: dict[str, Any] = {}
+    for model_id, entry_data in body.catalog.items():
+        if not isinstance(entry_data, dict):
+            raise ApiError(400, "invalid_catalog_entry", "Catalog entries must be objects.")
+        try:
+            validated_catalog[model_id] = RouteCatalogEntry.model_validate(entry_data).model_dump(
+                mode="json"
+            )
+        except Exception as err:
+            raise ApiError(400, "invalid_catalog_entry", f"Invalid catalog entry: {err}") from None
+
+    clean_models = [m.strip() for m in body.models if m.strip()]
     async with _engine(request).begin() as conn:
         existing = await conn.scalar(
             sa.select(provider_configs.c.id).where(provider_configs.c.provider == provider)
@@ -601,9 +623,9 @@ async def update_provider_config(
                     id=uuid.uuid4(),
                     provider=provider,
                     is_enabled=body.is_enabled,
-                    base_url=body.base_url,
-                    models=body.models,
-                    catalog=body.catalog,
+                    base_url=validated_url,
+                    models=clean_models,
+                    catalog=validated_catalog,
                 )
             )
         else:
@@ -612,20 +634,33 @@ async def update_provider_config(
                 .where(provider_configs.c.provider == provider)
                 .values(
                     is_enabled=body.is_enabled,
-                    base_url=body.base_url,
-                    models=body.models,
-                    catalog=body.catalog,
+                    base_url=validated_url,
+                    models=clean_models,
+                    catalog=validated_catalog,
                     updated_at=sa.func.now(),
                 )
             )
+    await apply_provider_overrides(
+        request.app.state.providers,
+        settings,
+        [
+            {
+                "provider": provider,
+                "is_enabled": body.is_enabled,
+                "base_url": validated_url,
+                "models": clean_models,
+                "catalog": validated_catalog,
+            }
+        ],
+    )
     await _user_store(request).write_audit(
         admin,
         "provider.update",
         "provider",
         provider,
-        {"is_enabled": body.is_enabled, "models": body.models},
+        {"is_enabled": body.is_enabled, "models": clean_models},
     )
-    return {"provider": provider, "updated": True}
+    return {"provider": provider, "updated": True, "reloaded": True}
 
 
 @router.get("/budgets")
@@ -845,7 +880,7 @@ async def create_user(
     if body.role == "team_user" and body.team_id is None:
         raise ApiError(400, "team_required", "team_user accounts must specify a team_id.")
     user = await store.create_user(
-        body.email, body.name, hash_password(body.password), body.role, body.team_id
+        body.email, body.name, await hash_password_async(body.password), body.role, body.team_id
     )
     await store.write_audit(
         admin, "user.create", "user", str(user.id), {"email": user.email, "role": user.role}

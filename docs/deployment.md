@@ -14,7 +14,7 @@
 1. Create separate **development** and **production** Neon projects in the same region as Render and Redis.
 2. Enable `pgvector` (handled automatically by migration `0001_enable_pgvector.py`).
 3. Create an application runtime role (read/write DML on tables, no DDL) and keep the owner role for migrations.
-4. Apply Alembic migrations (`0001` through `0007`) against the **direct** (non-`-pooler`) Neon host from a clean PowerShell session:
+4. Apply Alembic migrations (`0001` through `0008`) against the **direct** (non-`-pooler`) Neon host from a clean PowerShell session:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
@@ -53,8 +53,20 @@ Remote hosts automatically enforce TLS with certificate & hostname verification.
    - `TAP_REDIS_HOST`, `TAP_REDIS_PORT`, `TAP_REDIS_USERNAME`, `TAP_REDIS_PASSWORD`
    - `TAP_API_KEY_PEPPER` (≥ 32 random chars)
    - `TAP_ADMIN_JWT_SECRET` (≥ 32 random chars)
+   - `TAP_ADMIN_BOOTSTRAP_TOKEN` (≥ 16 random chars, or set `TAP_ADMIN_BOOTSTRAP_EMAIL` + `TAP_ADMIN_BOOTSTRAP_PASSWORD`)
    - `TAP_CORS_ORIGINS=https://<your-app>.vercel.app`
    - Provider API keys and model lists (`TAP_OPENAI_*`, `TAP_GROQ_*`, `TAP_ANTHROPIC_*`, `TAP_GEMINI_*`, `TAP_MISTRAL_*`)
+
+### Configuring Gemini Backup Provider (Groq -> Gemini Failover)
+To configure Google Gemini as a backup when Groq fails or returns 429/5xx:
+1. Set `TAP_GEMINI_API_KEY` in `.env` (local) or Render Environment Variables (production). Never commit or print the key.
+2. Set `TAP_GEMINI_MODELS=gemini-2.0-flash` (or your enabled Gemini model ID).
+3. Configure `TAP_FALLBACK_MODELS` (e.g. `{"openai/gpt-oss-20b":{"gemini":{"model":"gemini-2.0-flash","tools":true}}}`) and/or `TAP_ROUTING_POLICY` + `TAP_ROUTE_CATALOG`.
+4. Safely verify registration without printing secrets:
+```powershell
+.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'backend'); from gateway.config import get_settings; from gateway.providers import build_registry; s = get_settings(); r = build_registry(s); print('providers:', r.names(), 'gemini_key_set:', s.gemini_api_key is not None, 'fallback_configured:', bool(s.fallback_models))"
+```
+5. After starting the gateway, verify failover by sending a `/v1/chat/completions` request with `X-Tomato-Chaos: fail-provider=groq` and confirming `200` from `gemini`. Do not claim live failover works until tested with a real configured Gemini key.
 
 ---
 

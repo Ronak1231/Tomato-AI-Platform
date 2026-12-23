@@ -7,7 +7,9 @@ Demonstrates Tomato AI Platform end-to-end:
 - Demonstrates routing, fallback, PII redaction, usage/INR cost tracking, and trace visibility.
 """
 
+import hmac
 import json
+import re
 import uuid
 from decimal import Decimal
 from typing import Annotated, Any
@@ -18,9 +20,13 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from gateway.control_auth import UserRecord, UserStore, require_user
-from gateway.db import metadata
+from gateway.auth import hash_key, require_pepper
+from gateway.config import KNOWN_PROVIDERS
+from gateway.control_auth import UserRecord, UserStore, require_admin, require_user
+from gateway.db import TeamStore, metadata
 from gateway.errors import ApiError
+
+_KEY_RE = re.compile(r"tap_([0-9a-f]{12})_[A-Za-z0-9_-]{43}")
 
 refund_orders = sa.Table(
     "refund_orders",
@@ -166,20 +172,59 @@ async def ensure_seed_orders(engine: AsyncEngine) -> None:
             await conn.execute(refund_orders.insert(), list(SEED_ORDERS))
 
 
+def _evaluate_policy(order: Any) -> dict[str, Any]:
+    amount = Decimal(order["amount_inr"])
+    days = int(order["days_since_delivery"])
+    if days > 14:
+        return {
+            "eligible": False,
+            "policy": "OUTSIDE_14_DAY_WINDOW",
+            "max_auto_refund_inr": Decimal("0"),
+            "requires_escalation": False,
+        }
+    if amount > Decimal("2000"):
+        return {
+            "eligible": True,
+            "policy": "HIGH_VALUE_ESCALATION_REQUIRED",
+            "max_auto_refund_inr": Decimal("0"),
+            "requires_escalation": True,
+        }
+    if "missing" in order["reason"].lower() and "2 of 6" in order["reason"].lower():
+        partial = (amount * Decimal("2") / Decimal("6")).quantize(Decimal("0.01"))
+        return {
+            "eligible": True,
+            "policy": "PARTIAL_MISSING_ITEMS",
+            "max_auto_refund_inr": partial,
+            "requires_escalation": False,
+        }
+    return {
+        "eligible": True,
+        "policy": "AUTO_FULL_REFUND",
+        "max_auto_refund_inr": amount,
+        "requires_escalation": False,
+    }
+
+
 async def execute_refund_tool(
-    engine: AsyncEngine, name: str, arguments: dict[str, Any]
+    engine: AsyncEngine,
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    allowed_order_id: str | None = None,
 ) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return {"error": "Tool arguments must be a JSON object."}
     order_id = str(arguments.get("order_id", "")).strip().upper()
+    if not order_id:
+        return {"error": "order_id is required."}
+    if allowed_order_id is not None and order_id != allowed_order_id.strip().upper():
+        return {"error": "Security check failed: tool cannot access a different order_id."}
+
     async with engine.begin() as conn:
-        order = (
-            (
-                await conn.execute(
-                    sa.select(refund_orders).where(refund_orders.c.order_id == order_id)
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
+        query = sa.select(refund_orders).where(refund_orders.c.order_id == order_id)
+        if name in ("issue_refund", "escalate_ticket"):
+            query = query.with_for_update()
+        order = (await conn.execute(query)).mappings().one_or_none()
         if order is None:
             return {"error": f"Order {order_id} not found."}
 
@@ -198,42 +243,28 @@ async def execute_refund_tool(
             }
 
         if name == "check_refund_policy":
-            if days > 14:
-                return {
-                    "eligible": False,
-                    "policy": "OUTSIDE_14_DAY_WINDOW",
-                    "max_auto_refund_inr": 0.0,
-                    "requires_escalation": False,
-                }
-            if amount > Decimal("2000"):
-                return {
-                    "eligible": True,
-                    "policy": "HIGH_VALUE_ESCALATION_REQUIRED",
-                    "max_auto_refund_inr": 0.0,
-                    "requires_escalation": True,
-                }
-            if "missing" in order["reason"].lower() and "2 of 6" in order["reason"].lower():
-                partial = round(float(amount) * (2.0 / 6.0), 2)
-                return {
-                    "eligible": True,
-                    "policy": "PARTIAL_MISSING_ITEMS",
-                    "max_auto_refund_inr": partial,
-                    "requires_escalation": False,
-                }
+            policy = _evaluate_policy(order)
             return {
-                "eligible": True,
-                "policy": "AUTO_FULL_REFUND",
-                "max_auto_refund_inr": float(amount),
-                "requires_escalation": False,
+                "eligible": policy["eligible"],
+                "policy": policy["policy"],
+                "max_auto_refund_inr": float(policy["max_auto_refund_inr"]),
+                "requires_escalation": policy["requires_escalation"],
             }
 
         if name == "issue_refund":
-            if order["status"] == "refunded":
-                return {"error": "Order has already been refunded."}
-            req_amt = Decimal(str(arguments.get("refund_amount_inr", 0)))
-            if req_amt <= 0 or req_amt > amount or amount > Decimal("2000") or days > 14:
+            if order["status"] in ("refunded", "escalated"):
+                return {"error": f"Order cannot be refunded in status '{order['status']}'."}
+            policy = _evaluate_policy(order)
+            if not policy["eligible"] or policy["requires_escalation"]:
+                return {"error": "Safety check failed: order is not eligible for auto-refund."}
+            try:
+                req_amt = Decimal(str(arguments.get("refund_amount_inr", 0)))
+            except Exception:
+                return {"error": "Invalid refund_amount_inr value."}
+            max_allowed: Decimal = policy["max_auto_refund_inr"]
+            if req_amt <= 0 or req_amt > max_allowed:
                 return {
-                    "error": "Safety check failed: refund violates automatic approval cap/window."
+                    "error": f"Safety check failed: refund exceeds policy cap INR {max_allowed}."
                 }
             note = str(arguments.get("note", "Approved by Tomato Refund Agent"))[:500]
             await conn.execute(
@@ -244,6 +275,8 @@ async def execute_refund_tool(
             return {"status": "refunded", "order_id": order_id, "refunded_inr": float(req_amt)}
 
         if name == "escalate_ticket":
+            if order["status"] in ("refunded", "escalated"):
+                return {"error": f"Order cannot be escalated in status '{order['status']}'."}
             reason = str(arguments.get("reason", "Manual review required"))[:500]
             await conn.execute(
                 refund_orders.update()
@@ -292,7 +325,11 @@ async def run_refund_agent(
 
     headers: dict[str, str] = {"Authorization": f"Bearer {body.team_api_key}"}
     if body.chaos_fail_provider:
+        if body.chaos_fail_provider not in KNOWN_PROVIDERS:
+            raise ApiError(400, "invalid_chaos_header", "Unknown chaos provider.")
         headers["X-Tomato-Chaos"] = f"fail-provider={body.chaos_fail_provider}"
+
+    target_order_id = body.order_id.strip().upper()
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://tomato.gateway") as client:
@@ -327,8 +364,13 @@ async def run_refund_agent(
                 break
             for call in calls:
                 fn = call["function"]
-                args = json.loads(fn["arguments"]) if fn.get("arguments") else {}
-                result = await execute_refund_tool(engine, fn["name"], args)
+                try:
+                    args = json.loads(fn["arguments"]) if fn.get("arguments") else {}
+                except json.JSONDecodeError:
+                    args = {}
+                result = await execute_refund_tool(
+                    engine, fn["name"], args, allowed_order_id=target_order_id
+                )
                 tool_trace.append(
                     {"step": step + 1, "tool": fn["name"], "arguments": args, "result": result}
                 )
@@ -401,6 +443,19 @@ async def resolve_refund_endpoint(
     request: Request,
     user: Annotated[UserRecord, Depends(require_user)],
 ) -> dict[str, Any]:
+    match = _KEY_RE.fullmatch(body.team_api_key.strip())
+    if match is None:
+        raise ApiError(400, "invalid_api_key", "Malformed Team API key.")
+    store_teams: TeamStore = request.app.state.store
+    record = await store_teams.find_key(match[1])
+    digest = hash_key(body.team_api_key.strip(), require_pepper(request.app.state.settings))
+    if record is None or not hmac.compare_digest(digest, record.key_hash):
+        raise ApiError(401, "invalid_api_key", "Invalid Team API key.")
+    if not record.key_active or not record.team_active:
+        raise ApiError(403, "api_key_revoked", "API key or team is inactive.")
+    if user.role != "admin" and record.team_id != user.team_id:
+        raise ApiError(403, "forbidden", "Cannot execute agent with another team's API key.")
+
     engine: AsyncEngine = request.app.state.engine
     result = await run_refund_agent(request.app, engine, body)
     store: UserStore = request.app.state.user_store
@@ -417,12 +472,12 @@ async def resolve_refund_endpoint(
 @router.post("/reset")
 async def reset_refund_orders(
     request: Request,
-    user: Annotated[UserRecord, Depends(require_user)],
+    admin: Annotated[UserRecord, Depends(require_admin)],
 ) -> dict[str, str]:
     engine: AsyncEngine = request.app.state.engine
     async with engine.begin() as conn:
         await conn.execute(refund_orders.delete())
         await conn.execute(refund_orders.insert(), list(SEED_ORDERS))
     store: UserStore = request.app.state.user_store
-    await store.write_audit(user, "refund_agent.reset", "refund_orders", "all")
+    await store.write_audit(admin, "refund_agent.reset", "refund_orders", "all")
     return {"status": "reset"}

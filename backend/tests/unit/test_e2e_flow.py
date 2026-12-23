@@ -28,12 +28,22 @@ def test_end_to_end_gateway_fallback_rate_limit_and_usage(
             return httpx2.Response(503)
         return httpx2.Response(200, json=completion({"role": "assistant", "content": "ok"}))
 
-    with gateway(handler, fallback_models=FALLBACK, route_catalog=CATALOG) as (client, store, _):
+    with gateway(
+        handler,
+        fallback_models=FALLBACK,
+        route_catalog=CATALOG,
+        admin_bootstrap_token="e2e-bootstrap-token-123456",
+    ) as (client, store, _):
         client.app.state.rate_limiter = MemoryRateLimiter()
         # 1. Admin bootstraps account
         boot = client.post(
             "/api/auth/bootstrap",
-            json={"email": "lead@tomato.ai", "name": "Lead", "password": "Password123!"},
+            json={
+                "email": "lead@tomato.ai",
+                "name": "Lead",
+                "password": "Password123!",
+                "bootstrap_token": "e2e-bootstrap-token-123456",
+            },
         )
         assert boot.status_code == 200
         token = boot.json()["access_token"]

@@ -56,6 +56,37 @@ semantic_cache = sa.Table(
 )
 
 _IDENTIFIER_RE = re.compile(r"\b(?:[A-Z]{2,}-\d+|\d+(?:\.\d+)?)\b")
+_NEGATION_WORDS = frozenset(
+    {"not", "no", "never", "dont", "don't", "cant", "can't", "wont", "won't", "without"}
+)
+_ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("cancel", "renew"),
+    ("delete", "create"),
+    ("refund", "pay"),
+    ("refund", "payment"),
+    ("refund", "another"),
+    ("enable", "disable"),
+    ("start", "stop"),
+    ("add", "remove"),
+    ("open", "close"),
+    ("allow", "block"),
+    ("approve", "reject"),
+    ("upgrade", "downgrade"),
+)
+
+
+def _intent_compatible(incoming: str, cached: str) -> bool:
+    """Rejects semantic matches when negation polarity or opposing action verbs conflict."""
+    in_words = set(re.findall(r"[a-z0-9']+", incoming.lower()))
+    ca_words = set(re.findall(r"[a-z0-9']+", cached.lower()))
+    if (in_words & _NEGATION_WORDS) != (ca_words & _NEGATION_WORDS):
+        return False
+    for left, right in _ANTONYM_PAIRS:
+        in_has_l, in_has_r = left in in_words, right in in_words
+        ca_has_l, ca_has_r = left in ca_words, right in ca_words
+        if (in_has_l and ca_has_r and not ca_has_l) or (in_has_r and ca_has_l and not ca_has_r):
+            return False
+    return True
 
 
 def compute_embedding(text: str, dims: int = 128) -> list[float]:
@@ -97,10 +128,29 @@ def canonical_prompt_text(messages: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for msg in messages:
         role = msg.get("role", "")
+        if role in ("system", "developer"):
+            continue
         content = msg.get("content")
         text = content if isinstance(content, str) else json.dumps(content, sort_keys=True)
         parts.append(f"{role}:{text}")
     return "\n".join(parts)
+
+
+def build_context_hash(messages: list[dict[str, Any]], params: dict[str, Any]) -> str:
+    """Hashes system/developer prompts, response_format, and generation parameters."""
+    system_msgs = [m for m in messages if m.get("role") in ("system", "developer")]
+    context = {
+        "system_messages": system_msgs,
+        "temperature": params.get("temperature"),
+        "top_p": params.get("top_p"),
+        "max_completion_tokens": params.get("max_completion_tokens"),
+        "stop": params.get("stop"),
+        "seed": params.get("seed"),
+        "response_format": params.get("response_format"),
+    }
+    return hashlib.sha256(
+        json.dumps(context, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def build_cache_key(
@@ -116,6 +166,9 @@ def build_cache_key(
         "temperature": params.get("temperature"),
         "top_p": params.get("top_p"),
         "max_completion_tokens": params.get("max_completion_tokens"),
+        "stop": params.get("stop"),
+        "seed": params.get("seed"),
+        "user": params.get("user"),
         "response_format": params.get("response_format"),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -144,6 +197,7 @@ class SemanticCache(Protocol):
         cache_key: str,
         prompt_text: str,
         *,
+        context_hash: str = "",
         allow_semantic: bool,
         threshold: float,
     ) -> CacheLookupResult | None: ...
@@ -155,6 +209,8 @@ class SemanticCache(Protocol):
         prompt_text: str,
         response: dict[str, Any],
         ttl_seconds: int,
+        *,
+        context_hash: str = "",
     ) -> None: ...
     async def invalidate_team(self, team_id: uuid.UUID) -> int: ...
     async def stats(self, team_id: uuid.UUID) -> CacheStats: ...
@@ -183,6 +239,7 @@ class HybridSemanticCache:
         cache_key: str,
         prompt_text: str,
         *,
+        context_hash: str = "",
         allow_semantic: bool,
         threshold: float,
     ) -> CacheLookupResult | None:
@@ -236,14 +293,16 @@ class HybridSemanticCache:
                                     "1 - (embedding <=> CAST(:vec AS vector(128))) AS similarity "
                                     "FROM semantic_cache "
                                     "WHERE team_id = :team_id AND model = :model "
+                                    "AND request_hash = :ctx_hash "
                                     "AND expires_at > :now AND embedding IS NOT NULL "
                                     "ORDER BY embedding <=> CAST(:vec AS vector(128)) ASC "
-                                    "LIMIT 3"
+                                    "LIMIT 5"
                                 ),
                                 {
                                     "vec": vec_literal,
                                     "team_id": team_id,
                                     "model": model,
+                                    "ctx_hash": context_hash or cache_key,
                                     "now": now,
                                 },
                             )
@@ -255,7 +314,11 @@ class HybridSemanticCache:
                     for row in rows:
                         sim = float(row["similarity"])
                         same_ids = _literal_identifiers(row["prompt_text"]) == wanted_ids
-                        if sim >= threshold and same_ids:
+                        if (
+                            sim >= threshold
+                            and same_ids
+                            and _intent_compatible(prompt_text, row["prompt_text"])
+                        ):
                             await connection.execute(
                                 semantic_cache.update()
                                 .where(semantic_cache.c.id == row["id"])
@@ -278,6 +341,8 @@ class HybridSemanticCache:
         prompt_text: str,
         response: dict[str, Any],
         ttl_seconds: int,
+        *,
+        context_hash: str = "",
     ) -> None:
         encoded = json.dumps(response, separators=(",", ":"))
         try:
@@ -302,6 +367,7 @@ class HybridSemanticCache:
                             ":prompt_text, CAST(:embedding AS vector(128)), "
                             "CAST(:response_json AS jsonb), :ttl_seconds, :expires_at) "
                             "ON CONFLICT (team_id, cache_key) DO UPDATE SET "
+                            "request_hash = EXCLUDED.request_hash, "
                             "response_json = EXCLUDED.response_json, "
                             "expires_at = EXCLUDED.expires_at, "
                             "ttl_seconds = EXCLUDED.ttl_seconds"
@@ -311,7 +377,7 @@ class HybridSemanticCache:
                             "team_id": team_id,
                             "model": model,
                             "cache_key": cache_key,
-                            "request_hash": cache_key,
+                            "request_hash": context_hash or cache_key,
                             "prompt_text": prompt_text,
                             "embedding": vec_literal,
                             "response_json": encoded,
@@ -379,6 +445,7 @@ class _MemoryEntry:
     team_id: uuid.UUID
     model: str
     cache_key: str
+    context_hash: str
     prompt_text: str
     embedding: list[float]
     response: dict[str, Any]
@@ -399,6 +466,7 @@ class MemorySemanticCache:
         cache_key: str,
         prompt_text: str,
         *,
+        context_hash: str = "",
         allow_semantic: bool,
         threshold: float,
     ) -> CacheLookupResult | None:
@@ -411,11 +479,16 @@ class MemorySemanticCache:
             return None
         vec = compute_embedding(prompt_text)
         wanted_ids = _literal_identifiers(prompt_text)
+        ctx = context_hash or cache_key
         best: tuple[float, _MemoryEntry] | None = None
         for item in self.entries.values():
             if item.team_id != team_id or item.model != model or item.expires_at <= now:
                 continue
+            if item.context_hash != ctx:
+                continue
             if _literal_identifiers(item.prompt_text) != wanted_ids:
+                continue
+            if not _intent_compatible(prompt_text, item.prompt_text):
                 continue
             sim = cosine_similarity(vec, item.embedding)
             if sim >= threshold and (best is None or sim > best[0]):
@@ -433,11 +506,14 @@ class MemorySemanticCache:
         prompt_text: str,
         response: dict[str, Any],
         ttl_seconds: int,
+        *,
+        context_hash: str = "",
     ) -> None:
         self.entries[(team_id, cache_key)] = _MemoryEntry(
             team_id=team_id,
             model=model,
             cache_key=cache_key,
+            context_hash=context_hash or cache_key,
             prompt_text=prompt_text,
             embedding=compute_embedding(prompt_text),
             response=dict(response),

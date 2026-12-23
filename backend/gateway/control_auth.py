@@ -1,5 +1,6 @@
 """Control-plane authentication, scrypt password hashing, HMAC-SHA256 JWTs, RBAC, and audit log."""
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -16,11 +17,13 @@ import structlog
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from gateway.config import Settings
 from gateway.db import metadata
 from gateway.errors import ApiError
+from gateway.ratelimit import RateLimiter
 
 Role = Literal["admin", "team_user"]
 
@@ -57,6 +60,31 @@ audit_logs = sa.Table(
     ),
 )
 
+auth_bootstrap = sa.Table(
+    "auth_bootstrap",
+    metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column(
+        "bootstrapped_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+    ),
+)
+
+revoked_tokens = sa.Table(
+    "revoked_tokens",
+    metadata,
+    sa.Column("jti", sa.Uuid, primary_key=True),
+    sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column(
+        "revoked_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+    ),
+)
+
 
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
@@ -79,6 +107,14 @@ def verify_password(password: str, encoded: str) -> bool:
         return hmac.compare_digest(derived.hex(), hash_hex)
     except Exception:
         return False
+
+
+async def hash_password_async(password: str) -> str:
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password: str, encoded: str) -> bool:
+    return await asyncio.to_thread(verify_password, password, encoded)
 
 
 def _b64url(data: bytes) -> str:
@@ -113,6 +149,7 @@ def issue_token(
     payload = _b64url(
         json.dumps(
             {
+                "jti": str(uuid.uuid4()),
                 "sub": str(user_id),
                 "email": email,
                 "role": role,
@@ -174,6 +211,11 @@ class AuditRecord:
 
 class UserStore(Protocol):
     async def count_users(self) -> int: ...
+    async def claim_bootstrap(
+        self, email: str, name: str, password_hash: str
+    ) -> UserRecord | None: ...
+    async def revoke_token(self, jti: uuid.UUID, expires_at: datetime) -> None: ...
+    async def is_token_revoked(self, jti: uuid.UUID) -> bool: ...
     async def find_by_email(self, email: str) -> UserRecord | None: ...
     async def find_by_id(self, user_id: uuid.UUID) -> UserRecord | None: ...
     async def create_user(
@@ -206,6 +248,54 @@ class SqlUserStore:
             return int(
                 (await connection.scalar(sa.select(sa.func.count()).select_from(users))) or 0
             )
+
+    async def claim_bootstrap(self, email: str, name: str, password_hash: str) -> UserRecord | None:
+        uid = uuid.uuid4()
+        now = datetime.now(UTC)
+        clean_email = email.lower().strip()
+        clean_name = name.strip()
+        try:
+            async with self.engine.begin() as connection:
+                await connection.execute(auth_bootstrap.insert().values(id=1, bootstrapped_at=now))
+                existing = await connection.scalar(sa.select(sa.func.count()).select_from(users))
+                if existing and int(existing) > 0:
+                    raise IntegrityError("users_already_exist", None, Exception("already exists"))
+                await connection.execute(
+                    users.insert().values(
+                        id=uid,
+                        email=clean_email,
+                        name=clean_name,
+                        password_hash=password_hash,
+                        role="admin",
+                        team_id=None,
+                        is_active=True,
+                        created_at=now,
+                    )
+                )
+        except IntegrityError:
+            return None
+        return UserRecord(uid, clean_email, clean_name, password_hash, "admin", None, True, now)
+
+    async def revoke_token(self, jti: uuid.UUID, expires_at: datetime) -> None:
+        now = datetime.now(UTC)
+        async with self.engine.begin() as connection:
+            await connection.execute(
+                revoked_tokens.delete().where(revoked_tokens.c.expires_at < now)
+            )
+            exists = await connection.scalar(
+                sa.select(revoked_tokens.c.jti).where(revoked_tokens.c.jti == jti)
+            )
+            if exists is None:
+                await connection.execute(
+                    revoked_tokens.insert().values(jti=jti, expires_at=expires_at, revoked_at=now)
+                )
+
+    async def is_token_revoked(self, jti: uuid.UUID) -> bool:
+        async with self.engine.connect() as connection:
+            found = await connection.scalar(
+                sa.select(revoked_tokens.c.jti).where(revoked_tokens.c.jti == jti)
+            )
+        return found is not None
 
     async def find_by_email(self, email: str) -> UserRecord | None:
         async with self.engine.connect() as connection:
@@ -310,9 +400,23 @@ class MemoryUserStore:
     def __init__(self) -> None:
         self.users: dict[uuid.UUID, UserRecord] = {}
         self.audits: list[AuditRecord] = []
+        self.bootstrapped = False
+        self.revoked_jtis: dict[uuid.UUID, datetime] = {}
 
     async def count_users(self) -> int:
         return len(self.users)
+
+    async def claim_bootstrap(self, email: str, name: str, password_hash: str) -> UserRecord | None:
+        if self.bootstrapped or len(self.users) > 0:
+            return None
+        self.bootstrapped = True
+        return await self.create_user(email, name, password_hash, "admin", None)
+
+    async def revoke_token(self, jti: uuid.UUID, expires_at: datetime) -> None:
+        self.revoked_jtis[jti] = expires_at
+
+    async def is_token_revoked(self, jti: uuid.UUID) -> bool:
+        return jti in self.revoked_jtis
 
     async def find_by_email(self, email: str) -> UserRecord | None:
         lower = email.lower().strip()
@@ -379,16 +483,12 @@ async def bootstrap_admin_user(settings: Settings, store: UserStore) -> None:
     if not settings.admin_bootstrap_email or not settings.admin_bootstrap_password:
         return
     try:
-        if await store.count_users() > 0:
-            return
-        await store.create_user(
-            settings.admin_bootstrap_email,
-            "Platform Administrator",
-            hash_password(settings.admin_bootstrap_password.get_secret_value()),
-            "admin",
-            None,
+        pw_hash = await hash_password_async(settings.admin_bootstrap_password.get_secret_value())
+        user = await store.claim_bootstrap(
+            settings.admin_bootstrap_email, "Platform Administrator", pw_hash
         )
-        structlog.get_logger("gateway.auth").info("admin_user_bootstrapped")
+        if user is not None:
+            structlog.get_logger("gateway.auth").info("admin_user_bootstrapped")
     except Exception as error:
         structlog.get_logger("gateway.auth").warning(
             "admin_bootstrap_skipped", error_type=type(error).__name__
@@ -399,14 +499,41 @@ def _user_store(request: Request) -> UserStore:
     return request.app.state.user_store  # type: ignore[no-any-return]
 
 
-async def require_user(request: Request) -> UserRecord:
-    settings: Settings = request.app.state.settings
+def _extract_token(request: Request) -> str:
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         token = request.cookies.get("tap_session", "")
-    if not token.strip():
+    return token.strip()
+
+
+async def _check_jti_revoked(request: Request, jti_raw: Any) -> bool:
+    if not jti_raw:
+        return False
+    try:
+        jti = uuid.UUID(str(jti_raw))
+    except ValueError:
+        return True
+    redis = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        try:
+            async with asyncio.timeout(request.app.state.settings.dependency_timeout_seconds):
+                if await redis.get(f"tap:revoked:{jti}"):
+                    return True
+        except Exception as error:
+            structlog.get_logger("gateway.auth").debug(
+                "redis_revocation_check_skipped", error_type=type(error).__name__
+            )
+    return await _user_store(request).is_token_revoked(jti)
+
+
+async def require_user(request: Request) -> UserRecord:
+    settings: Settings = request.app.state.settings
+    token = _extract_token(request)
+    if not token:
         raise ApiError(401, "unauthenticated", "Authentication required.")
-    payload = decode_token(settings, token.strip())
+    payload = decode_token(settings, token)
+    if await _check_jti_revoked(request, payload.get("jti")):
+        raise ApiError(401, "token_revoked", "Session token has been revoked.")
     try:
         uid = uuid.UUID(str(payload["sub"]))
     except ValueError:
@@ -447,6 +574,7 @@ class BootstrapRequest(BaseModel):
     email: str = Field(min_length=3, max_length=254)
     name: str = Field(min_length=1, max_length=200)
     password: str = Field(min_length=8, max_length=200)
+    bootstrap_token: str = Field(min_length=16, max_length=256)
 
 
 class UserView(BaseModel):
@@ -473,29 +601,106 @@ def _user_view(user: UserRecord) -> UserView:
     )
 
 
+_BOOTSTRAP_LOCK = asyncio.Lock()
+
+
 @router.get("/status")
 async def auth_status(request: Request) -> dict[str, bool]:
-    """Lets the login page know whether initial admin bootstrap is needed."""
+    """Lets the login page know whether initial admin bootstrap is needed and enabled."""
+    settings: Settings = request.app.state.settings
     count = await _user_store(request).count_users()
-    return {"needs_bootstrap": count == 0}
+    return {
+        "needs_bootstrap": count == 0,
+        "bootstrap_enabled": settings.admin_bootstrap_token is not None,
+    }
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded[:64]
+    client = getattr(request, "client", None)
+    return str(client.host)[:64] if client and getattr(client, "host", None) else "unknown"
+
+
+async def _enforce_auth_rate_limit(
+    request: Request,
+    bucket: str,
+    limit: int,
+    window_seconds: int = 300,
+) -> None:
+    limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    if limiter is None:
+        return
+    res = await limiter.check(
+        bucket, limit, window_seconds=window_seconds, fail_policy="degraded_local"
+    )
+    if not res.allowed:
+        raise ApiError(
+            429,
+            "login_rate_limited",
+            "Too many authentication attempts. Try again later.",
+            headers={"Retry-After": str(res.retry_after_seconds)},
+        )
 
 
 @router.post("/bootstrap", response_model=LoginResponse)
 async def bootstrap(request: Request, body: BootstrapRequest) -> LoginResponse:
+    settings: Settings = request.app.state.settings
+    ip = _client_ip(request)
+    await _enforce_auth_rate_limit(request, f"bootstrap:{ip}", limit=10, window_seconds=300)
+    if settings.admin_bootstrap_token is None:
+        raise ApiError(
+            403,
+            "bootstrap_disabled",
+            "Interactive admin bootstrap is disabled. Configure TAP_ADMIN_BOOTSTRAP_TOKEN or "
+            "provision an admin via environment/CLI.",
+        )
+    if not hmac.compare_digest(
+        body.bootstrap_token, settings.admin_bootstrap_token.get_secret_value()
+    ):
+        raise ApiError(403, "invalid_bootstrap_token", "Invalid bootstrap initialization token.")
+
     store = _user_store(request)
-    if await store.count_users() > 0:
+    pw_hash = await hash_password_async(body.password)
+    async with _BOOTSTRAP_LOCK:
+        user = await store.claim_bootstrap(body.email, body.name, pw_hash)
+    if user is None:
         raise ApiError(409, "already_bootstrapped", "An account already exists. Please sign in.")
-    user = await store.create_user(body.email, body.name, hash_password(body.password), "admin")
     await store.write_audit(user, "user.bootstrap", "user", str(user.id))
-    token = issue_token(request.app.state.settings, user.id, user.email, user.role, user.team_id)
+    token = issue_token(settings, user.id, user.email, user.role, user.team_id)
     return LoginResponse(access_token=token, user=_user_view(user))
 
 
 @router.post("/login", response_model=LoginResponse)
 async def login(request: Request, body: LoginRequest) -> LoginResponse:
+    ip = _client_ip(request)
+    email_norm = body.email.lower().strip()
+    # Cap both (ip, email) brute-force and single-IP spraying without enabling cross-IP account DoS.
+    await _enforce_auth_rate_limit(request, f"login_ip:{ip}", limit=20, window_seconds=300)
+    limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    if limiter is not None:
+        retry_after = await limiter.is_blocked(
+            f"login_fail:{ip}:{email_norm}", limit=5, window_seconds=300
+        )
+        if retry_after > 0:
+            raise ApiError(
+                429,
+                "login_rate_limited",
+                "Too many failed login attempts. Try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
     store = _user_store(request)
-    user = await store.find_by_email(body.email)
-    if user is None or not user.is_active or not verify_password(body.password, user.password_hash):
+    user = await store.find_by_email(email_norm)
+    valid = (
+        user is not None
+        and user.is_active
+        and await verify_password_async(body.password, user.password_hash)
+    )
+    if not valid or user is None:
+        await _enforce_auth_rate_limit(
+            request, f"login_fail:{ip}:{email_norm}", limit=5, window_seconds=300
+        )
         raise ApiError(401, "invalid_credentials", "Invalid email or password.")
     await store.touch_login(user.id)
     await store.write_audit(user, "user.login", "user", str(user.id))
@@ -504,7 +709,33 @@ async def login(request: Request, body: LoginRequest) -> LoginResponse:
 
 
 @router.post("/logout")
-async def logout() -> dict[str, str]:
+async def logout(request: Request) -> dict[str, str]:
+    token = _extract_token(request)
+    if token:
+        settings: Settings = request.app.state.settings
+        try:
+            payload = decode_token(settings, token)
+        except ApiError:
+            return {"status": "ok"}
+        jti_raw = payload.get("jti")
+        exp = int(payload.get("exp", 0))
+        if jti_raw:
+            try:
+                jti = uuid.UUID(str(jti_raw))
+                exp_dt = datetime.fromtimestamp(exp, tz=UTC)
+                await _user_store(request).revoke_token(jti, exp_dt)
+                redis = getattr(request.app.state, "redis", None)
+                ttl = max(1, exp - int(time.time()))
+                if redis is not None:
+                    try:
+                        async with asyncio.timeout(settings.dependency_timeout_seconds):
+                            await redis.set(f"tap:revoked:{jti}", "1", ex=ttl)
+                    except Exception as error:
+                        structlog.get_logger("gateway.auth").warning(
+                            "redis_token_revoke_failed", error_type=type(error).__name__
+                        )
+            except ValueError:
+                pass
     return {"status": "ok"}
 
 

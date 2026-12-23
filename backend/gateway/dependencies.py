@@ -16,14 +16,21 @@ Check = Callable[[], Awaitable[None]]
 
 
 def create_engine(settings: Settings) -> AsyncEngine:
+    connect_args: dict[str, object] = {
+        "timeout": settings.dependency_timeout_seconds,
+        "ssl": settings.postgres_ssl(),
+        # Neon's -pooler runs PgBouncer in transaction mode, which rejects
+        # asyncpg's per-connection prepared statement cache.
+        "statement_cache_size": 0,
+    }
     return create_async_engine(
         settings.database_url(),
         pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=5,
+        pool_recycle=300,
         hide_parameters=True,  # keeps values such as key hashes out of errors
-        connect_args={
-            "timeout": settings.dependency_timeout_seconds,
-            "ssl": settings.postgres_ssl(),
-        },
+        connect_args=connect_args,
     )
 
 

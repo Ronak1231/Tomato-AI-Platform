@@ -13,12 +13,19 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from gateway.control_auth import UserRecord, UserStore, require_user, resolve_team_scope
-from gateway.db import metadata
+from gateway.control_auth import UserRecord, UserStore, require_user, resolve_team_scope, users
+from gateway.db import KeyRecord, api_keys, metadata, teams
 from gateway.errors import ApiError
 from gateway.execution import ResilientExecutor
 from gateway.providers import ProviderRegistry
-from gateway.usage import price_for, read_usage
+from gateway.ratelimit import RateLimiter
+from gateway.usage import (
+    RequestRecorder,
+    estimate_input_tokens,
+    max_candidate_cost_inr,
+    price_for,
+    read_usage,
+)
 
 prompts_table = sa.Table(
     "prompts",
@@ -173,6 +180,12 @@ class CreatePromptVersionRequest(BaseModel):
     publish: bool = False
 
 
+class UpdatePromptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=1000)
+
+
 class PublishPromptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: int = Field(ge=1)
@@ -197,6 +210,7 @@ class CreateEvalRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     dataset_id: uuid.UUID
     name: str = Field(min_length=1, max_length=200)
+    team_id: uuid.UUID | None = None
     prompt_id: uuid.UUID | None = None
     prompt_versions: list[int] = Field(default_factory=list)
     models: list[str] = Field(min_length=1, max_length=10)
@@ -263,13 +277,30 @@ async def list_prompts(
     ]
 
 
+def _require_prompt_write_access(user: UserRecord, prompt_team_id: uuid.UUID | None) -> None:
+    if prompt_team_id is None:
+        if user.role != "admin":
+            raise ApiError(
+                403, "forbidden", "Only administrators can modify or publish global prompts."
+            )
+        return
+    resolve_team_scope(user, prompt_team_id)
+
+
 @router.post("/prompts", status_code=201)
 async def create_prompt(
     request: Request,
     body: CreatePromptRequest,
     user: Annotated[UserRecord, Depends(require_user)],
 ) -> dict[str, Any]:
-    team_id = resolve_team_scope(user, body.team_id) if user.role != "admin" else body.team_id
+    if user.role != "admin":
+        if user.team_id is None:
+            raise ApiError(403, "forbidden", "No team assigned to this user.")
+        if body.team_id is not None and body.team_id != user.team_id:
+            raise ApiError(403, "forbidden", "Access to other teams is forbidden.")
+        team_id: uuid.UUID | None = user.team_id
+    else:
+        team_id = body.team_id
     pid = uuid.uuid4()
     vid = uuid.uuid4()
     variables = extract_variables(body.template, body.system_prompt)
@@ -331,8 +362,7 @@ async def get_prompt(
         )
         if prompt is None:
             raise ApiError(404, "prompt_not_found", "Prompt not found.")
-        if prompt["team_id"] is not None:
-            resolve_team_scope(user, prompt["team_id"])
+        _require_prompt_write_access(user, prompt["team_id"])
         versions = (
             (
                 await conn.execute(
@@ -369,6 +399,36 @@ async def get_prompt(
     }
 
 
+@router.patch("/prompts/{prompt_id}")
+async def update_prompt_metadata(
+    prompt_id: uuid.UUID,
+    body: UpdatePromptRequest,
+    request: Request,
+    user: Annotated[UserRecord, Depends(require_user)],
+) -> dict[str, Any]:
+    updates: dict[str, Any] = {"updated_at": sa.func.now()}
+    if body.name is not None:
+        updates["name"] = body.name
+    if body.description is not None:
+        updates["description"] = body.description
+    async with _engine(request).begin() as conn:
+        prompt = (
+            (await conn.execute(sa.select(prompts_table).where(prompts_table.c.id == prompt_id)))
+            .mappings()
+            .one_or_none()
+        )
+        if prompt is None:
+            raise ApiError(404, "prompt_not_found", "Prompt not found.")
+        _require_prompt_write_access(user, prompt["team_id"])
+        await conn.execute(
+            prompts_table.update().where(prompts_table.c.id == prompt_id).values(**updates)
+        )
+    await _user_store(request).write_audit(
+        user, "prompt.update", "prompt", str(prompt_id), {"fields": sorted(updates)}
+    )
+    return {"id": str(prompt_id), "updated": True}
+
+
 @router.post("/prompts/{prompt_id}/versions", status_code=201)
 async def create_prompt_version(
     prompt_id: uuid.UUID,
@@ -385,8 +445,7 @@ async def create_prompt_version(
         )
         if prompt is None:
             raise ApiError(404, "prompt_not_found", "Prompt not found.")
-        if prompt["team_id"] is not None:
-            resolve_team_scope(user, prompt["team_id"])
+        _require_prompt_write_access(user, prompt["team_id"])
         latest = int(
             (
                 await conn.scalar(
@@ -445,8 +504,7 @@ async def publish_prompt_version(
         )
         if prompt is None:
             raise ApiError(404, "prompt_not_found", "Prompt not found.")
-        if prompt["team_id"] is not None:
-            resolve_team_scope(user, prompt["team_id"])
+        _require_prompt_write_access(user, prompt["team_id"])
         exists = await conn.scalar(
             sa.select(prompt_versions.c.id).where(
                 prompt_versions.c.prompt_id == prompt_id,
@@ -502,7 +560,14 @@ async def create_dataset(
     request: Request,
     user: Annotated[UserRecord, Depends(require_user)],
 ) -> dict[str, Any]:
-    team_id = resolve_team_scope(user, body.team_id) if user.role != "admin" else body.team_id
+    if user.role != "admin":
+        if user.team_id is None:
+            raise ApiError(403, "forbidden", "No team assigned to this user.")
+        if body.team_id is not None and body.team_id != user.team_id:
+            raise ApiError(403, "forbidden", "Access to other teams is forbidden.")
+        team_id: uuid.UUID | None = user.team_id
+    else:
+        team_id = body.team_id
     did = uuid.uuid4()
     items = [item.model_dump() for item in body.items]
     async with _engine(request).begin() as conn:
@@ -524,14 +589,31 @@ async def create_dataset(
 @router.get("/evaluations/runs")
 async def list_eval_runs(
     request: Request,
-    _: Annotated[UserRecord, Depends(require_user)],
+    user: Annotated[UserRecord, Depends(require_user)],
 ) -> list[dict[str, Any]]:
     async with _engine(request).connect() as conn:
-        rows = (
-            (await conn.execute(sa.select(eval_runs).order_by(eval_runs.c.created_at.desc())))
-            .mappings()
-            .all()
+        query = (
+            sa.select(
+                eval_runs,
+                eval_datasets.c.team_id.label("dataset_team_id"),
+                users.c.team_id.label("creator_team_id"),
+            )
+            .join_from(eval_runs, eval_datasets)
+            .outerjoin(users, eval_runs.c.created_by == users.c.id)
         )
+        if user.role != "admin":
+            if user.team_id is None:
+                return []
+            query = query.where(
+                sa.or_(
+                    eval_datasets.c.team_id == user.team_id,
+                    sa.and_(
+                        eval_datasets.c.team_id.is_(None),
+                        users.c.team_id == user.team_id,
+                    ),
+                )
+            )
+        rows = (await conn.execute(query.order_by(eval_runs.c.created_at.desc()))).mappings().all()
     return [
         {
             "id": str(r["id"]),
@@ -559,6 +641,10 @@ async def run_evaluation(
     settings = request.app.state.settings
     registry: ProviderRegistry = request.app.state.providers
     executor: ResilientExecutor = request.app.state.executor
+    limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+
+    eval_team_id = resolve_team_scope(user, body.team_id) if user.role != "admin" else body.team_id
+    team_key_record: KeyRecord | None = None
 
     async with engine.connect() as conn:
         dataset = (
@@ -572,8 +658,25 @@ async def run_evaluation(
         )
         if dataset is None:
             raise ApiError(404, "dataset_not_found", "Evaluation dataset not found.")
+        if dataset["team_id"] is not None:
+            resolve_team_scope(user, dataset["team_id"])
+            if eval_team_id is None:
+                eval_team_id = dataset["team_id"]
         prompt_rows: list[Any] = []
         if body.prompt_id is not None:
+            prompt = (
+                (
+                    await conn.execute(
+                        sa.select(prompts_table).where(prompts_table.c.id == body.prompt_id)
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if prompt is None:
+                raise ApiError(404, "prompt_not_found", "Prompt not found.")
+            if prompt["team_id"] is not None:
+                resolve_team_scope(user, prompt["team_id"])
             q = sa.select(prompt_versions).where(prompt_versions.c.prompt_id == body.prompt_id)
             if body.prompt_versions:
                 q = q.where(prompt_versions.c.version.in_(body.prompt_versions))
@@ -582,6 +685,72 @@ async def run_evaluation(
             )
             if not prompt_rows:
                 raise ApiError(404, "prompt_not_found", "Prompt version(s) not found.")
+
+        if eval_team_id is not None:
+            team_row = (
+                (await conn.execute(sa.select(teams).where(teams.c.id == eval_team_id)))
+                .mappings()
+                .one_or_none()
+            )
+            if team_row is None or not team_row["is_active"]:
+                raise ApiError(403, "team_inactive", "Target team for evaluation is inactive.")
+            key_row = (
+                (
+                    await conn.execute(
+                        sa.select(api_keys)
+                        .where(api_keys.c.team_id == eval_team_id)
+                        .order_by(api_keys.c.is_active.desc(), api_keys.c.created_at.desc())
+                        .limit(1)
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if key_row is None:
+                raise ApiError(
+                    400,
+                    "team_key_required",
+                    "Team must have at least one API key to track evaluation usage.",
+                )
+            team_key_record = KeyRecord(
+                key_id=key_row["id"],
+                key_hash=key_row["key_hash"],
+                key_active=bool(key_row["is_active"]),
+                team_id=team_row["id"],
+                team_active=bool(team_row["is_active"]),
+                default_provider=team_row["default_provider"],
+                default_model=team_row["default_model"],
+                routing_policy=team_row["routing_policy"],
+                rpm=team_row["rpm"],
+                budget_inr=team_row["budget_inr"],
+                token_budget=team_row["token_budget"],
+                blocked_topics=tuple(team_row["blocked_topics"] or ()),
+                guardrail_config=dict(team_row["guardrail_config"] or {}),
+                team_name=team_row["name"],
+                team_slug=team_row["slug"],
+            )
+
+    if limiter is not None:
+        if team_key_record is not None:
+            rpm = team_key_record.rpm or settings.default_rpm or 60
+            rl = await limiter.check(
+                f"eval_team:{team_key_record.team_id}",
+                rpm,
+                window_seconds=60,
+                fail_policy="degraded_local",
+            )
+        else:
+            # Admin-only global dataset run (explicitly exempt from team budget).
+            rl = await limiter.check(
+                f"eval_admin:{user.id}", 20, window_seconds=60, fail_policy="degraded_local"
+            )
+        if not rl.allowed:
+            raise ApiError(
+                429,
+                "rate_limit_exceeded",
+                "Evaluation rate limit exceeded.",
+                headers={"Retry-After": str(rl.retry_after_seconds)},
+            )
 
     run_id = uuid.uuid4()
     versions_to_test: list[Any] = list(prompt_rows) if prompt_rows else [None]
@@ -601,93 +770,195 @@ async def run_evaluation(
 
     results_to_save: list[dict[str, Any]] = []
     buckets: dict[str, dict[str, Any]] = {}
+    run_failed_error: str | None = None
 
-    for pver in versions_to_test:
-        ver_num = pver["version"] if pver else None
-        for model_name in body.models:
-            key_label = f"{model_name}@v{ver_num}" if ver_num is not None else model_name
-            bucket = buckets.setdefault(
-                key_label,
-                {
-                    "model": model_name,
-                    "prompt_version": ver_num,
-                    "total": 0,
-                    "passed": 0,
-                    "score_sum": 0.0,
-                    "latency_sum": 0.0,
-                    "cost_inr": Decimal(0),
-                    "tokens": 0,
-                },
-            )
-            for idx, item in enumerate(dataset["items"]):
-                vars_map = dict(item.get("variables") or {})
-                if "input" not in vars_map:
-                    vars_map["input"] = item["input"]
-                messages: list[dict[str, Any]] = []
-                if pver and pver["system_prompt"]:
-                    messages.append(
-                        {
-                            "role": "system",
-                            "content": render_template(pver["system_prompt"], vars_map),
-                        }
-                    )
-                user_content = (
-                    render_template(pver["template"], vars_map) if pver else str(item["input"])
-                )
-                messages.append({"role": "user", "content": user_content})
-
-                started = time.perf_counter()
-                output_text: str | None = None
-                err_msg: str | None = None
-                cost = Decimal(0)
-                tokens = 0
-                try:
-                    provider, resolved_model = registry.resolve(model_name, None, None, settings)
-                    completion = await executor.complete(
-                        [(provider, resolved_model)],
-                        {"model": resolved_model, "messages": messages, "temperature": 0.0},
-                        f"eval-{run_id}-{idx}",
-                    )
-                    output_text = (
-                        completion.choices[0].message.content if completion.choices else None
-                    )
-                    tok = read_usage(completion)
-                    if tok is not None:
-                        tokens = tok.total
-                        price = price_for(settings, provider.name, resolved_model)
-                        if price is not None:
-                            cost = price.cost(tok.input, tok.output)
-                    passed, score = score_output(output_text, item.get("expected"))
-                except Exception as error:
-                    passed, score = False, 0.0
-                    err_msg = type(error).__name__
-                latency_ms = round((time.perf_counter() - started) * 1000, 2)
-
-                bucket["total"] += 1
-                if passed:
-                    bucket["passed"] += 1
-                bucket["score_sum"] += score
-                bucket["latency_sum"] += latency_ms
-                bucket["cost_inr"] += cost
-                bucket["tokens"] += tokens
-
-                results_to_save.append(
+    try:
+        for pver in versions_to_test:
+            ver_num = pver["version"] if pver else None
+            for model_name in body.models:
+                key_label = f"{model_name}@v{ver_num}" if ver_num is not None else model_name
+                bucket = buckets.setdefault(
+                    key_label,
                     {
-                        "id": uuid.uuid4(),
-                        "run_id": run_id,
-                        "item_index": idx,
                         "model": model_name,
                         "prompt_version": ver_num,
-                        "output_text": output_text,
-                        "expected_text": item.get("expected"),
-                        "passed": passed,
-                        "score": score,
-                        "latency_ms": latency_ms,
-                        "cost_inr": cost,
-                        "tokens": tokens,
-                        "error": err_msg,
-                    }
+                        "total": 0,
+                        "passed": 0,
+                        "score_sum": 0.0,
+                        "latency_sum": 0.0,
+                        "cost_inr": Decimal(0),
+                        "tokens": 0,
+                    },
                 )
+                for idx, item in enumerate(dataset["items"]):
+                    vars_map = dict(item.get("variables") or {})
+                    if "input" not in vars_map:
+                        vars_map["input"] = item["input"]
+                    messages: list[dict[str, Any]] = []
+                    if pver and pver["system_prompt"]:
+                        messages.append(
+                            {
+                                "role": "system",
+                                "content": render_template(pver["system_prompt"], vars_map),
+                            }
+                        )
+                    user_content = (
+                        render_template(pver["template"], vars_map) if pver else str(item["input"])
+                    )
+                    messages.append({"role": "user", "content": user_content})
+
+                    started = time.perf_counter()
+                    output_text: str | None = None
+                    err_msg: str | None = None
+                    cost = Decimal(0)
+                    tokens = 0
+                    recorder: RequestRecorder | None = None
+                    try:
+                        provider, resolved_model = registry.resolve(
+                            model_name, None, None, settings
+                        )
+                        call_params: dict[str, Any] = {
+                            "model": resolved_model,
+                            "messages": messages,
+                            "temperature": 0.0,
+                            "max_completion_tokens": settings.default_max_output_tokens,
+                        }
+                        if team_key_record is not None:
+                            if (
+                                team_key_record.budget_inr is not None
+                                and settings.unpriced_model_policy == "block"
+                                and price_for(settings, provider.name, resolved_model) is None
+                            ):
+                                raise ApiError(
+                                    400,
+                                    "unpriced_model_not_allowed",
+                                    "Budget-constrained teams cannot run unpriced eval models.",
+                                )
+                            recorder = RequestRecorder(
+                                request.app.state.ledger,
+                                settings,
+                                team_key_record,
+                                f"eval-{run_id}-{idx}",
+                                False,
+                                requested_model=model_name,
+                                provider=provider.name,
+                                model=resolved_model,
+                                prompt_id=body.prompt_id,
+                                prompt_version=ver_num,
+                            )
+                            await recorder.start()
+                            if (
+                                team_key_record.budget_inr is not None
+                                or team_key_record.token_budget is not None
+                            ):
+                                in_est = estimate_input_tokens(call_params)
+                                out_est = settings.default_max_output_tokens
+                                res_inr = max_candidate_cost_inr(
+                                    settings, [(provider, resolved_model)], in_est, out_est
+                                )
+                                await recorder.reserve_budget(res_inr, in_est + out_est)
+
+                        completion = await executor.complete(
+                            [(provider, resolved_model)],
+                            call_params,
+                            f"eval-{run_id}-{idx}",
+                            recorder,
+                        )
+                        output_text = (
+                            completion.choices[0].message.content if completion.choices else None
+                        )
+                        tok = read_usage(completion)
+                        if tok is not None:
+                            tokens = tok.total
+                            price = price_for(
+                                settings,
+                                provider.name,
+                                resolved_model,
+                                allow_fallback=(
+                                    team_key_record is not None
+                                    and team_key_record.budget_inr is not None
+                                ),
+                            )
+                            if price is not None:
+                                cost = price.cost(tok.input, tok.output)
+                        passed, score = score_output(output_text, item.get("expected"))
+                    except ApiError as api_err:
+                        passed, score = False, 0.0
+                        err_msg = api_err.code
+                        if recorder is not None:
+                            await recorder.finish("failed", {"error_code": api_err.code})
+                        if api_err.code in ("budget_exceeded", "unpriced_model_not_allowed"):
+                            run_failed_error = api_err.message
+                            raise
+                    except Exception as error:
+                        passed, score = False, 0.0
+                        err_msg = type(error).__name__
+                        if recorder is not None:
+                            await recorder.finish("failed", {"error_code": err_msg})
+                    latency_ms = round((time.perf_counter() - started) * 1000, 2)
+
+                    bucket["total"] += 1
+                    if passed:
+                        bucket["passed"] += 1
+                    bucket["score_sum"] += score
+                    bucket["latency_sum"] += latency_ms
+                    bucket["cost_inr"] += cost
+                    bucket["tokens"] += tokens
+
+                    results_to_save.append(
+                        {
+                            "id": uuid.uuid4(),
+                            "run_id": run_id,
+                            "item_index": idx,
+                            "model": model_name,
+                            "prompt_version": ver_num,
+                            "output_text": output_text,
+                            "expected_text": item.get("expected"),
+                            "passed": passed,
+                            "score": score,
+                            "latency_ms": latency_ms,
+                            "cost_inr": cost,
+                            "tokens": tokens,
+                            "error": err_msg,
+                        }
+                    )
+    except ApiError as error:
+        run_failed_error = error.message
+        summary = {
+            k: {
+                "model": v["model"],
+                "prompt_version": v["prompt_version"],
+                "total": v["total"],
+                "passed": v["passed"],
+                "accuracy": round(v["passed"] / v["total"], 4) if v["total"] else 0.0,
+                "avg_score": round(v["score_sum"] / v["total"], 4) if v["total"] else 0.0,
+                "avg_latency_ms": round(v["latency_sum"] / v["total"], 2) if v["total"] else 0.0,
+                "total_cost_inr": str(v["cost_inr"]),
+                "total_tokens": v["tokens"],
+            }
+            for k, v in buckets.items()
+        }
+        async with engine.begin() as conn:
+            if results_to_save:
+                await conn.execute(eval_results.insert(), results_to_save)
+            await conn.execute(
+                eval_runs.update()
+                .where(eval_runs.c.id == run_id)
+                .values(status="failed", summary=summary, completed_at=datetime.now(UTC))
+            )
+        raise ApiError(error.status, error.code, run_failed_error) from None
+    except Exception as error:
+        async with engine.begin() as conn:
+            if results_to_save:
+                await conn.execute(eval_results.insert(), results_to_save)
+            await conn.execute(
+                eval_runs.update()
+                .where(eval_runs.c.id == run_id)
+                .values(status="failed", completed_at=datetime.now(UTC))
+            )
+        raise ApiError(
+            500, "evaluation_failed", f"Evaluation failed: {type(error).__name__}"
+        ) from None
 
     summary = {
         k: {
@@ -721,16 +992,39 @@ async def run_evaluation(
 async def get_eval_run(
     run_id: uuid.UUID,
     request: Request,
-    _: Annotated[UserRecord, Depends(require_user)],
+    user: Annotated[UserRecord, Depends(require_user)],
 ) -> dict[str, Any]:
     async with _engine(request).connect() as conn:
         run = (
-            (await conn.execute(sa.select(eval_runs).where(eval_runs.c.id == run_id)))
+            (
+                await conn.execute(
+                    sa.select(
+                        eval_runs,
+                        eval_datasets.c.team_id.label("dataset_team_id"),
+                        users.c.team_id.label("creator_team_id"),
+                    )
+                    .join_from(eval_runs, eval_datasets)
+                    .outerjoin(users, eval_runs.c.created_by == users.c.id)
+                    .where(eval_runs.c.id == run_id)
+                )
+            )
             .mappings()
             .one_or_none()
         )
         if run is None:
             raise ApiError(404, "eval_run_not_found", "Evaluation run not found.")
+        if user.role != "admin":
+            if user.team_id is None:
+                raise ApiError(403, "forbidden", "No team assigned to this user.")
+            ds_team = run["dataset_team_id"]
+            if ds_team is not None and ds_team != user.team_id:
+                raise ApiError(
+                    403, "forbidden", "Access to other teams' evaluation runs is forbidden."
+                )
+            if ds_team is None and run["creator_team_id"] != user.team_id:
+                raise ApiError(
+                    403, "forbidden", "Access to other teams' evaluation runs is forbidden."
+                )
         rows = (
             (
                 await conn.execute(

@@ -48,3 +48,24 @@ def user_store(monkeypatch: pytest.MonkeyPatch) -> MemoryUserStore:
     memory = MemoryUserStore()
     monkeypatch.setattr("gateway.main.SqlUserStore", lambda _: memory)
     return memory
+
+
+@pytest.fixture(autouse=True)
+def no_startup_db_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit tests must not attempt real Postgres/Redis connections during lifespan startup."""
+
+    async def _noop(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    class _NoopReaper:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("gateway.main.load_provider_overrides", _noop)
+    monkeypatch.setattr("gateway.main.ReservationReaper", _NoopReaper)

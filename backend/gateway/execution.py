@@ -45,7 +45,7 @@ class AttemptHandle(Protocol):
     """What happened to one provider attempt, for the usage ledger."""
 
     def observe(self, response: object) -> None: ...
-    async def succeeded(self) -> None: ...
+    async def succeeded(self, *, finalize_request: bool = True) -> None: ...
     async def failed(self, failure: Failure, *, output_started: bool = False) -> None: ...
     async def interrupted(self) -> None: ...
     async def not_sent(self) -> None: ...
@@ -153,6 +153,8 @@ class ResilientExecutor:
         params: dict[str, Any],
         request_id: str,
         record: AttemptLog | None = None,
+        *,
+        finalize_request: bool = True,
     ) -> ChatCompletion:
         """The first successful completion. Candidates are (provider, model), primary first."""
 
@@ -164,7 +166,7 @@ class ResilientExecutor:
         permit.succeeded()
         if handle is not None:
             handle.observe(completion)
-            await handle.succeeded()
+            await handle.succeeded(finalize_request=finalize_request)
         return completion
 
     async def open_stream(

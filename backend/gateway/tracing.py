@@ -3,6 +3,7 @@
 import asyncio
 import math
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any
@@ -16,42 +17,112 @@ from gateway.control_auth import UserRecord, require_user, resolve_team_scope
 from gateway.db import teams
 from gateway.errors import ApiError
 from gateway.guardrails import guardrail_events
-from gateway.usage import budget_reservations, usage_attempts, usage_requests
+from gateway.usage import (
+    RequestRecord,
+    UsageLedger,
+    budget_reservations,
+    usage_attempts,
+    usage_requests,
+)
 
 router = APIRouter(prefix="/admin/v1", tags=["observability"])
 
+TraceHandler = Callable[[dict[str, Any]], Awaitable[None]]
+
 
 class TraceProcessor:
-    """Non-blocking background trace event queue processed asynchronously."""
+    """Non-blocking background trace event queue processed asynchronously.
 
-    def __init__(self) -> None:
-        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2048)
+    Durability guarantee:
+    - Billable provider requests and attempts are persisted synchronously in PostgreSQL via
+      RequestRecorder/UsageLedger and never depend on this queue.
+    - Cache-hit telemetry and lightweight request trace updates enqueue here so they do not
+      block the user-facing response path; stop() drains pending items up to 5 seconds on
+      graceful shutdown. If the bounded queue (2048 items) saturates, dropped_count increments
+      and a warning is logged without corrupting request accounting.
+    """
+
+    def __init__(
+        self,
+        ledger: UsageLedger | None = None,
+        handler: TraceHandler | None = None,
+        maxsize: int = 2048,
+    ) -> None:
+        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=maxsize)
         self._task: asyncio.Task[None] | None = None
+        self._ledger = ledger
+        self._handler = handler
         self.processed_count = 0
+        self.failed_count = 0
+        self.dropped_count = 0
 
     def start(self) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._drain())
 
-    def enqueue(self, event: dict[str, Any]) -> None:
+    def enqueue(self, event: dict[str, Any]) -> bool:
+        if self._task is None:
+            self.start()
         try:
             self._queue.put_nowait(event)
+            return True
         except asyncio.QueueFull:
-            structlog.get_logger("gateway.tracing").warning("trace_queue_full")
+            self.dropped_count += 1
+            structlog.get_logger("gateway.tracing").warning(
+                "trace_queue_full", dropped_count=self.dropped_count
+            )
+            return False
+
+    async def _process_event(self, event: dict[str, Any]) -> None:
+        if self._handler is not None:
+            await self._handler(event)
+            return
+        ledger = self._ledger
+        if ledger is None:
+            return
+        kind = event.get("kind")
+        if kind == "cache_hit":
+            record: RequestRecord = event["record"]
+            await ledger.create_request(record)
+            await ledger.finish_request(record.id, "succeeded", event.get("trace"))
+        elif kind == "request_trace":
+            request_id: uuid.UUID = event["request_id"]
+            await ledger.finish_request(request_id, str(event["status"]), event.get("trace"))
 
     async def _drain(self) -> None:
         while True:
             event = await self._queue.get()
             try:
+                await self._process_event(event)
                 self.processed_count += 1
                 structlog.get_logger("gateway.tracing").debug(
                     "trace_processed", request_id=event.get("request_id")
                 )
+            except Exception as error:
+                self.failed_count += 1
+                structlog.get_logger("gateway.tracing").warning(
+                    "trace_processing_failed",
+                    error_type=type(error).__name__,
+                    request_id=event.get("request_id"),
+                )
             finally:
                 self._queue.task_done()
 
+    async def flush(self, timeout_seconds: float = 5.0) -> None:
+        if not self._queue.empty():
+            async with asyncio.timeout(timeout_seconds):
+                await self._queue.join()
+
     async def stop(self) -> None:
         if self._task is not None:
+            try:
+                await self.flush(timeout_seconds=5.0)
+            except Exception as error:
+                structlog.get_logger("gateway.tracing").warning(
+                    "trace_flush_failed",
+                    error_type=type(error).__name__,
+                    remaining=self._queue.qsize(),
+                )
             self._task.cancel()
             try:
                 await self._task
@@ -99,6 +170,37 @@ async def get_overview(
         att_filters.append(usage_attempts.c.team_id == scoped_team)
 
     async with engine.connect() as conn:
+        req_agg = (
+            (
+                await conn.execute(
+                    sa.select(
+                        sa.func.count().label("total_requests"),
+                        sa.func.count()
+                        .filter(usage_requests.c.status == "succeeded")
+                        .label("succeeded_requests"),
+                        sa.func.count()
+                        .filter(usage_requests.c.status.in_(("failed", "interrupted")))
+                        .label("failed_requests"),
+                        sa.func.count()
+                        .filter(usage_requests.c.cache_hit.is_(True))
+                        .label("cache_hits"),
+                        sa.func.count()
+                        .filter(usage_requests.c.fallback_used.is_(True))
+                        .label("fallback_count"),
+                        sa.func.percentile_cont(0.5)
+                        .within_group(usage_requests.c.latency_ms)
+                        .filter(usage_requests.c.latency_ms.is_not(None))
+                        .label("latency_p50_ms"),
+                        sa.func.percentile_cont(0.95)
+                        .within_group(usage_requests.c.latency_ms)
+                        .filter(usage_requests.c.latency_ms.is_not(None))
+                        .label("latency_p95_ms"),
+                    ).where(*req_filters)
+                )
+            )
+            .mappings()
+            .one()
+        )
         req_rows = (
             (
                 await conn.execute(
@@ -120,6 +222,7 @@ async def get_overview(
                     )
                     .where(*req_filters)
                     .order_by(usage_requests.c.created_at.desc())
+                    .limit(15)
                 )
             )
             .mappings()
@@ -228,12 +331,13 @@ async def get_overview(
             or 0
         )
 
-    total_requests = len(req_rows)
-    succeeded = sum(1 for r in req_rows if r["status"] == "succeeded")
-    failed = sum(1 for r in req_rows if r["status"] in ("failed", "interrupted"))
-    cache_hits = sum(1 for r in req_rows if r["cache_hit"])
-    fallbacks = sum(1 for r in req_rows if r["fallback_used"])
-    latencies = sorted(float(r["latency_ms"]) for r in req_rows if r["latency_ms"] is not None)
+    total_requests = int(req_agg["total_requests"])
+    succeeded = int(req_agg["succeeded_requests"])
+    failed = int(req_agg["failed_requests"])
+    cache_hits = int(req_agg["cache_hits"])
+    fallbacks = int(req_agg["fallback_count"])
+    p50_ms = round(float(req_agg["latency_p50_ms"] or 0.0), 2)
+    p95_ms = round(float(req_agg["latency_p95_ms"] or 0.0), 2)
 
     team_names = {r["id"]: r["name"] for r in team_rows}
     spend_map = {r["team_id"]: r for r in team_spend_rows}
@@ -266,8 +370,8 @@ async def get_overview(
         "cache_hit_ratio": round(cache_hits / total_requests, 4) if total_requests else 0.0,
         "fallback_count": fallbacks,
         "guardrail_events": guardrail_count,
-        "latency_p50_ms": percentile(latencies, 50),
-        "latency_p95_ms": percentile(latencies, 95),
+        "latency_p50_ms": p50_ms,
+        "latency_p95_ms": p95_ms,
         "input_tokens": int(att_agg["input_tokens"]),
         "output_tokens": int(att_agg["output_tokens"]),
         "total_tokens": int(att_agg["total_tokens"]),

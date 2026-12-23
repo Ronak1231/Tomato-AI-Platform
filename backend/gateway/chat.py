@@ -3,6 +3,7 @@
 import json
 import re
 import time
+import uuid
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from typing import Annotated, Any
@@ -14,7 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from gateway.auth import authenticate
-from gateway.cache import SemanticCache, build_cache_key
+from gateway.cache import SemanticCache, build_cache_key, build_context_hash
 from gateway.config import Settings
 from gateway.db import KeyRecord
 from gateway.disconnect import ClientDisconnected, run_until_disconnect
@@ -33,9 +34,11 @@ from gateway.ratelimit import enforce_rate_limit
 from gateway.routing import rank_candidates
 from gateway.schemas import ChatRequest
 from gateway.usage import (
+    RequestRecord,
     RequestRecorder,
     estimate_input_tokens,
     max_candidate_cost_inr,
+    price_for,
 )
 
 router = APIRouter(tags=["openai"])
@@ -195,6 +198,7 @@ async def chat_completions(
     guardrail_store: GuardrailStore | None = getattr(request.app.state, "guardrails", None)
     guardrails_on = settings.guardrails_enabled and bool(key.guardrail_config.get("enabled", True))
     guardrail_action: str | None = None
+    pii_redacted = False
     if guardrails_on:
         topics = [*key.blocked_topics, *key.guardrail_config.get("blocked_topics", [])]
         matched_topic = check_blocked_topics(params["messages"], topics)
@@ -238,6 +242,7 @@ async def chat_completions(
             if pii_types:
                 params["messages"] = cleaned_messages
                 guardrail_action = "redacted"
+                pii_redacted = True
                 if guardrail_store is not None:
                     await guardrail_store.record(
                         GuardrailEventRecord(
@@ -249,18 +254,25 @@ async def chat_completions(
                         )
                     )
 
-    # M4 Semantic & Exact Cache (non-streaming, non-tool, non-chaos requests only).
+    # M4 Semantic & Exact Cache (non-streaming, non-tool, non-chaos, non-dynamic requests).
     cache: SemanticCache | None = getattr(request.app.state, "cache", None)
     headers = getattr(request, "headers", {})
     cache_control = headers.get("Cache-Control", "").lower()
     tomato_cache = headers.get("X-Tomato-Cache", "").lower()
+    dynamic_request = body.user is not None or pii_redacted
     bypass_read = (
         excluded is not None
+        or dynamic_request
         or "no-cache" in cache_control
         or "no-store" in cache_control
         or tomato_cache == "bypass"
     )
-    bypass_write = excluded is not None or "no-store" in cache_control or tomato_cache == "bypass"
+    bypass_write = (
+        excluded is not None
+        or dynamic_request
+        or "no-store" in cache_control
+        or tomato_cache == "bypass"
+    )
     cache_enabled = (
         cache is not None
         and settings.cache_enabled
@@ -269,12 +281,20 @@ async def chat_completions(
         and not needs_tools
     )
     cache_key = ""
+    context_hash = ""
     prompt_text = ""
     cache_header: dict[str, str] = {}
+    trace_processor = getattr(request.app.state, "trace_processor", None)
     if cache_enabled and cache is not None:
         cache_key, prompt_text = build_cache_key(key.team_id, model, params["messages"], params)
+        context_hash = build_context_hash(params["messages"], params)
         if not bypass_read:
-            allow_semantic = body.temperature is None or body.temperature <= 0.3
+            semantic_allowed_for_team = bool(
+                key.guardrail_config.get("cache_semantic_enabled", settings.cache_semantic_enabled)
+            )
+            allow_semantic = semantic_allowed_for_team and (
+                body.temperature is None or body.temperature <= 0.3
+            )
             threshold = float(
                 key.guardrail_config.get(
                     "cache_similarity_threshold", settings.cache_similarity_threshold
@@ -285,38 +305,60 @@ async def chat_completions(
                 model,
                 cache_key,
                 prompt_text,
+                context_hash=context_hash,
                 allow_semantic=allow_semantic,
                 threshold=threshold,
             )
             if hit is not None:
-                hit_recorder = RequestRecorder(
-                    request.app.state.ledger,
-                    settings,
-                    key,
-                    request_id,
+                hit_record = RequestRecord(
+                    uuid.uuid4(),
+                    key.team_id,
+                    key.key_id,
+                    request_id[:128],
                     False,
                     requested_model=body.model,
                     provider="cache",
                     model=model,
+                    cache_hit=True,
+                    cache_type=hit.hit_type,
                     guardrail_action=guardrail_action,
                 )
-                await hit_recorder.start()
-                await hit_recorder.finish(
-                    "succeeded",
-                    {
-                        "provider": "cache",
-                        "model": model,
-                        "cache_hit": True,
-                        "cache_type": hit.hit_type,
-                        "latency_ms": round((time.perf_counter() - started) * 1000, 2),
-                        "cost_inr": Decimal(0),
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "total_tokens": 0,
-                    },
-                )
-                headers = {**rate_headers, "X-Tomato-Cache": f"HIT-{hit.hit_type.upper()}"}
-                return JSONResponse(hit.response, headers=headers)
+                hit_trace = {
+                    "provider": "cache",
+                    "model": model,
+                    "cache_hit": True,
+                    "cache_type": hit.hit_type,
+                    "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+                    "cost_inr": Decimal(0),
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "total_tokens": 0,
+                }
+                if trace_processor is not None:
+                    trace_processor.enqueue(
+                        {
+                            "kind": "cache_hit",
+                            "request_id": request_id,
+                            "record": hit_record,
+                            "trace": hit_trace,
+                        }
+                    )
+                else:
+                    hit_recorder = RequestRecorder(
+                        request.app.state.ledger,
+                        settings,
+                        key,
+                        request_id,
+                        False,
+                        requested_model=body.model,
+                        provider="cache",
+                        model=model,
+                        guardrail_action=guardrail_action,
+                    )
+                    await hit_recorder.start()
+                    await hit_recorder.finish("succeeded", hit_trace)
+                resp_headers = {**rate_headers, "X-Tomato-Cache": f"HIT-{hit.hit_type.upper()}"}
+                return JSONResponse(hit.response, headers=resp_headers)
         cache_header["X-Tomato-Cache"] = "MISS"
 
     structlog.get_logger("gateway.chat").info(
@@ -331,6 +373,19 @@ async def chat_completions(
         # For this request only. The provider is not called, so its breaker is not touched.
         candidates = [(p, m) for p, m in candidates if p.name != excluded]
         structlog.get_logger("gateway.chat").info("chaos_provider_excluded", provider=excluded)
+
+    if (
+        key.budget_inr is not None
+        and settings.unpriced_model_policy == "block"
+        and candidates
+        and not any(price_for(settings, p.name, m) is not None for p, m in candidates)
+    ):
+        raise ApiError(
+            400,
+            "unpriced_model_not_allowed",
+            "Budget-constrained teams cannot call unpriced models under current policy.",
+        )
+
     recorder = RequestRecorder(
         request.app.state.ledger,
         settings,
@@ -348,6 +403,8 @@ async def chat_completions(
         output_limit = (
             body.max_completion_tokens or body.max_tokens or settings.default_max_output_tokens
         )
+        if "max_completion_tokens" not in params:
+            params["max_completion_tokens"] = output_limit
         reserved_tokens = input_tokens + output_limit
         reserved_inr = max_candidate_cost_inr(settings, candidates, input_tokens, output_limit)
         try:
@@ -363,6 +420,7 @@ async def chat_completions(
         unowned.append(stream)
         return stream
 
+    needs_schema_validation = guardrails_on and params.get("response_format") is not None
     try:
         if body.stream:
             response = ProviderStreamResponse(
@@ -374,10 +432,16 @@ async def chat_completions(
             return response
         completion = await run_until_disconnect(
             request.receive,
-            lambda: executor.complete(candidates, params, request_id, recorder),
+            lambda: executor.complete(
+                candidates,
+                params,
+                request_id,
+                recorder,
+                finalize_request=not needs_schema_validation,
+            ),
         )
         # M5 Output JSON Schema Validation + 1 automatic repair retry.
-        if guardrails_on and params.get("response_format") is not None:
+        if needs_schema_validation:
             content_text = completion.choices[0].message.content if completion.choices else None
             schema_err = validate_json_output(content_text, params["response_format"])
             if schema_err is not None:
@@ -405,7 +469,13 @@ async def chat_completions(
                 repair_params = {**params, "messages": repair_messages}
                 completion = await run_until_disconnect(
                     request.receive,
-                    lambda: executor.complete(candidates, repair_params, request_id, recorder),
+                    lambda: executor.complete(
+                        candidates,
+                        repair_params,
+                        request_id,
+                        recorder,
+                        finalize_request=False,
+                    ),
                 )
                 repaired_text = (
                     completion.choices[0].message.content if completion.choices else None
@@ -428,6 +498,7 @@ async def chat_completions(
                         f"Model output failed JSON validation after repair retry: {repaired_err}",
                     )
                 recorder.set_trace(guardrail_action="repaired")
+            await recorder.finish("succeeded")
     except ClientDisconnected:
         await recorder.finish("interrupted")
         structlog.get_logger("gateway.chat").info("client_disconnected", provider=provider.name)
@@ -435,14 +506,42 @@ async def chat_completions(
         return Response(status_code=499)
     except ApiError as error:
         await recorder.finish("failed", {"error_code": error.code})
+        if trace_processor is not None:
+            trace_processor.enqueue(
+                {
+                    "kind": "telemetry",
+                    "request_id": request_id,
+                    "ledger_request_id": str(recorder.request_id),
+                    "status": "failed",
+                    "error_code": error.code,
+                }
+            )
         raise
     finally:
         for stream in unowned:
             await stream.close()
 
+    if trace_processor is not None:
+        trace_processor.enqueue(
+            {
+                "kind": "telemetry",
+                "request_id": request_id,
+                "ledger_request_id": str(recorder.request_id),
+                "status": "succeeded",
+                "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+            }
+        )
     payload = completion.model_dump(mode="json", exclude_unset=True)
     if cache_enabled and cache is not None and not bypass_write:
         ttl = int(key.guardrail_config.get("cache_ttl_seconds", settings.cache_ttl_seconds))
-        await cache.store(key.team_id, model, cache_key, prompt_text, payload, ttl)
+        await cache.store(
+            key.team_id,
+            model,
+            cache_key,
+            prompt_text,
+            payload,
+            ttl,
+            context_hash=context_hash,
+        )
     merged_headers = {**rate_headers, **cache_header}
     return JSONResponse(payload, headers=merged_headers or None)

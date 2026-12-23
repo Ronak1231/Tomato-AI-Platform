@@ -43,8 +43,11 @@ def test_password_hashing_and_jwt_roundtrip() -> None:
 
 
 def test_auth_bootstrap_login_and_rbac_enforcement(user_store: MemoryUserStore) -> None:
-    with gateway() as (client, _, _):
-        assert client.get("/api/auth/status").json() == {"needs_bootstrap": True}
+    with gateway(admin_bootstrap_token="bootstrap-secret-token-123456") as (client, _, _):
+        assert client.get("/api/auth/status").json() == {
+            "needs_bootstrap": True,
+            "bootstrap_enabled": True,
+        }
 
         boot = client.post(
             "/api/auth/bootstrap",
@@ -52,16 +55,25 @@ def test_auth_bootstrap_login_and_rbac_enforcement(user_store: MemoryUserStore) 
                 "email": "admin@tomato.ai",
                 "name": "Admin",
                 "password": "StrongPassword123!",
+                "bootstrap_token": "bootstrap-secret-token-123456",
             },
         )
         assert boot.status_code == 200
         admin_token = boot.json()["access_token"]
-        assert client.get("/api/auth/status").json() == {"needs_bootstrap": False}
+        assert client.get("/api/auth/status").json() == {
+            "needs_bootstrap": False,
+            "bootstrap_enabled": True,
+        }
 
         # Second bootstrap is rejected.
         second = client.post(
             "/api/auth/bootstrap",
-            json={"email": "x@tomato.ai", "name": "X", "password": "StrongPassword123!"},
+            json={
+                "email": "x@tomato.ai",
+                "name": "X",
+                "password": "StrongPassword123!",
+                "bootstrap_token": "bootstrap-secret-token-123456",
+            },
         )
         assert second.status_code == 409
 
@@ -227,7 +239,9 @@ async def test_refund_agent_calls_only_tomato_gateway_with_tools(
     async def fake_ensure(_engine: Any) -> None:
         return None
 
-    async def fake_exec(_engine: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    async def fake_exec(
+        _engine: Any, name: str, args: dict[str, Any], **_kwargs: Any
+    ) -> dict[str, Any]:
         oid = args["order_id"]
         if name == "lookup_order":
             return {"order_id": oid, "amount_inr": float(orders[oid]["amount_inr"])}

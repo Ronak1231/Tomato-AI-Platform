@@ -56,6 +56,16 @@ class MemoryLedger:
 
     async def reserve_attempt(self, attempt: AttemptRecord) -> None:
         self._check("reserve_attempt")
+        # Mirror PostgreSQL uq_usage_attempts_number (request_id, attempt_number) constraint.
+        for existing in self.attempts.values():
+            if (
+                existing.request_id == attempt.request_id
+                and existing.attempt_number == attempt.attempt_number
+            ):
+                raise ValueError(
+                    f"duplicate attempt_number {attempt.attempt_number} "
+                    f"for request {attempt.request_id}"
+                )
         self.attempts[attempt.id] = attempt
         self.statuses[attempt.id] = "reserved"
 

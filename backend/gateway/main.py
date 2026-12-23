@@ -29,10 +29,10 @@ from gateway.execution import ResilientExecutor
 from gateway.guardrails import SqlGuardrailStore
 from gateway.limits import BodyLimitMiddleware
 from gateway.logging import RequestContextMiddleware, configure_logging
-from gateway.providers import build_registry
+from gateway.providers import build_registry, load_provider_overrides
 from gateway.ratelimit import RedisRateLimiter
 from gateway.tracing import TraceProcessor
-from gateway.usage import SqlUsageLedger
+from gateway.usage import ReservationReaper, SqlUsageLedger
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -47,11 +47,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redis = create_redis(settings)
         provider_registry = build_registry(settings)
         user_store = SqlUserStore(engine)
-        trace_processor = TraceProcessor()
+        ledger = SqlUsageLedger(engine)
+        trace_processor = TraceProcessor(ledger=ledger)
         trace_processor.start()
+        reservation_reaper = ReservationReaper(
+            ledger=ledger, interval_seconds=settings.reservation_reap_interval_seconds
+        )
+        reservation_reaper.start()
+        await load_provider_overrides(provider_registry, settings, engine)
         app.state.engine = engine
         app.state.store = SqlTeamStore(engine)
-        app.state.ledger = SqlUsageLedger(engine)
+        app.state.ledger = ledger
         app.state.user_store = user_store
         app.state.providers = provider_registry
         app.state.executor = ResilientExecutor(
@@ -59,16 +65,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         app.state.redis = redis
         app.state.rate_limiter = RedisRateLimiter(
-            redis, settings.dependency_timeout_seconds, settings.rate_limit_fail_mode
+            redis,
+            settings.dependency_timeout_seconds,
+            settings.rate_limit_fail_mode,
+            settings.rate_limit_degraded_cap,
         )
         app.state.cache = HybridSemanticCache(engine, redis, settings.dependency_timeout_seconds)
         app.state.guardrails = SqlGuardrailStore(engine)
         app.state.trace_processor = trace_processor
+        app.state.reservation_reaper = reservation_reaper
         app.state.checks = {"postgres": postgres_check(engine), "redis": redis_check(redis)}
         await bootstrap_admin_user(settings, user_store)
         try:
             yield
         finally:
+            await reservation_reaper.stop()
             await trace_processor.stop()
             await provider_registry.aclose()
             await redis.aclose()

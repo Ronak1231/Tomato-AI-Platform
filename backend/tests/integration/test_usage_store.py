@@ -288,3 +288,24 @@ async def test_budget_reservations_are_concurrent_safe_and_expire(
     )
     assert res3.allowed
     assert await ledger.reap_expired_reservations() >= 1
+
+
+async def test_schema_repair_sequential_attempts_succeed_under_postgres_unique_constraint(
+    settings: Settings, engine: AsyncEngine
+) -> None:
+    from gateway.usage import RequestRecorder
+
+    key = await new_key(settings, engine)
+    ledger = SqlUsageLedger(engine)
+    recorder = RequestRecorder(ledger, settings, key, "repair-pg-1", False)
+    await recorder.start()
+
+    a1 = await recorder.begin("openai", "m-openai", 1)
+    await a1.succeeded(finalize_request=False)
+    # Second begin() with raw number=1 must auto-increment to attempt_number=2.
+    a2 = await recorder.begin("openai", "m-openai", 1)
+    await a2.succeeded(finalize_request=False)
+    await recorder.finish("succeeded")
+
+    stored_req = await row(engine, usage_requests, recorder.request_id)
+    assert stored_req["status"] == "succeeded"

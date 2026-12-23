@@ -153,7 +153,12 @@ async def test_semantic_cache_hits_isolates_teams_and_prevents_identifier_collis
     ledger: MemoryLedger,
     cache: MemorySemanticCache,
 ) -> None:
-    with gateway(cache_enabled=True, cache_similarity_threshold=0.75, route_catalog=CATALOG) as (
+    with gateway(
+        cache_enabled=True,
+        cache_semantic_enabled=True,
+        cache_similarity_threshold=0.75,
+        route_catalog=CATALOG,
+    ) as (
         client,
         store,
         seen,

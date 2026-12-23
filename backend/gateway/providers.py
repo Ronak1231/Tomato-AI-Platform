@@ -1,21 +1,26 @@
 """Adapters for OpenAI-compatible providers. Retries and fallback are in gateway.execution."""
 
+import math
 import time
 from typing import Annotated, Any
 
 import httpx2
 import openai
+import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, Request
 from openai import AsyncOpenAI, AsyncStream
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from gateway.auth import authenticate
-from gateway.config import Settings
+from gateway.config import RouteCatalogEntry, Settings
 from gateway.db import KeyRecord
 from gateway.errors import ApiError
+from gateway.ratelimit import enforce_rate_limit
 from gateway.resilience import InvalidResponseError
 from gateway.schemas import EmbeddingRequest
+from gateway.usage import Outcome, RequestRecorder, Tokens, max_candidate_cost_inr, price_for
 
 
 def normalize_error(error: Exception) -> ApiError:
@@ -88,6 +93,14 @@ class ProviderRegistry:
         if provider.name in self._providers:
             raise ValueError(f"provider {provider.name} is already registered")
         self._providers[provider.name] = provider
+
+    def unregister(self, name: str) -> Provider | None:
+        return self._providers.pop(name, None)
+
+    def replace(self, provider: Provider) -> Provider | None:
+        old = self._providers.get(provider.name)
+        self._providers[provider.name] = provider
+        return old
 
     def get(self, name: str) -> Provider | None:
         return self._providers.get(name)
@@ -214,6 +227,65 @@ def build_registry(settings: Settings) -> ProviderRegistry:
     return registry
 
 
+async def apply_provider_overrides(
+    registry: ProviderRegistry,
+    settings: Settings,
+    rows: list[Any],
+) -> None:
+    """Applies persisted provider_configs overrides onto the active runtime registry."""
+    cls_map: dict[str, type[Provider]] = {"groq": GroqProvider}
+    for row in rows:
+        name = str(row["provider"])
+        key = getattr(settings, f"{name}_api_key", None)
+        is_enabled = bool(row["is_enabled"])
+        base_url = str(row["base_url"] or getattr(settings, f"{name}_base_url", ""))
+        models = [str(m).strip() for m in (row["models"] or []) if str(m).strip()]
+
+        catalog_raw = row.get("catalog") or {}
+        if isinstance(catalog_raw, dict) and catalog_raw:
+            parsed_catalog: dict[str, RouteCatalogEntry] = {}
+            for model_id, entry_data in catalog_raw.items():
+                if isinstance(entry_data, dict):
+                    parsed_catalog[str(model_id)] = RouteCatalogEntry.model_validate(entry_data)
+            settings.route_catalog[name] = parsed_catalog
+
+        if not is_enabled or key is None or not models:
+            removed = registry.unregister(name)
+            if removed is not None:
+                await removed.aclose()
+            continue
+
+        validated_url = Settings.remote_providers_require_https(base_url)
+        client = AsyncOpenAI(
+            api_key=key.get_secret_value(),
+            base_url=validated_url,
+            timeout=settings.provider_timeout_seconds,
+            max_retries=0,
+        )
+        provider_cls = cls_map.get(name, Provider)
+        old = registry.replace(provider_cls(name, client, models))
+        if old is not None:
+            await old.aclose()
+
+
+async def load_provider_overrides(
+    registry: ProviderRegistry,
+    settings: Settings,
+    engine: AsyncEngine,
+) -> None:
+    """Loads persisted provider overrides from PostgreSQL best-effort."""
+    from gateway.admin import provider_configs
+
+    try:
+        async with engine.connect() as conn:
+            rows = (await conn.execute(sa.select(provider_configs))).mappings().all()
+        await apply_provider_overrides(registry, settings, list(rows))
+    except Exception as error:
+        structlog.get_logger("gateway.providers").warning(
+            "provider_overrides_not_loaded", error_type=type(error).__name__
+        )
+
+
 router = APIRouter(tags=["openai"])
 
 
@@ -250,17 +322,72 @@ async def list_models(
 async def create_embeddings(
     body: EmbeddingRequest,
     request: Request,
-    _: Annotated[KeyRecord, Depends(authenticate)],
+    key: Annotated[KeyRecord, Depends(authenticate)],
 ) -> dict[str, Any]:
-    """OpenAI-compatible embeddings endpoint using deterministic 128-dim vectors."""
+    """OpenAI-compatible local 128-dim embeddings with rate-limit & budget accounting."""
     from gateway.cache import compute_embedding
 
+    rate_headers = await enforce_rate_limit(
+        request, key, scope="embeddings", fail_policy="degraded_local"
+    )
+    settings: Settings = request.app.state.settings
     texts = [body.input] if isinstance(body.input, str) else body.input
+    token_estimate = sum(max(1, math.ceil(len(t) / 3)) for t in texts)
+    if (
+        key.budget_inr is not None
+        and settings.unpriced_model_policy == "block"
+        and price_for(settings, "local", body.model) is None
+    ):
+        raise ApiError(
+            400,
+            "unpriced_model_not_allowed",
+            "Budget-constrained teams cannot call unpriced embedding models.",
+        )
+
+    request_id = str(structlog.contextvars.get_contextvars().get("request_id", ""))
+    recorder = RequestRecorder(
+        request.app.state.ledger,
+        settings,
+        key,
+        request_id,
+        False,
+        requested_model=body.model,
+        provider="local",
+        model=body.model,
+    )
+    await recorder.start()
+    if key.budget_inr is not None or key.token_budget is not None:
+        reserved_inr = max_candidate_cost_inr(settings, [("local", body.model)], token_estimate, 0)
+        try:
+            await recorder.reserve_budget(reserved_inr, token_estimate)
+        except ApiError:
+            await recorder.finish("failed")
+            raise
+
+    attempt = await recorder.begin("local", body.model, 1)
     items = [
         {"object": "embedding", "index": i, "embedding": compute_embedding(text)}
         for i, text in enumerate(texts)
     ]
-    token_estimate = sum(max(1, len(t.split())) for t in texts)
+    tokens = Tokens(token_estimate, 0, token_estimate)
+    catalog_price = price_for(settings, "local", body.model)
+    price = catalog_price or (
+        price_for(settings, "local", body.model, allow_fallback=True)
+        if key.budget_inr is not None
+        else None
+    )
+    cost = price.cost(token_estimate, 0) if price is not None else None
+    basis = (
+        "provider_usage"
+        if catalog_price is not None
+        else ("estimated" if cost is not None else "unknown")
+    )
+    await recorder.settle(
+        attempt._attempt.id, Outcome("succeeded", basis, tokens, cost, None, body.model)
+    )
+    recorder.add_attempt_totals(tokens, cost)
+    await recorder.finish("succeeded")
+    del rate_headers
     return {
         "object": "list",
         "data": items,

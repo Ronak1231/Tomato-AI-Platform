@@ -10,9 +10,9 @@ describe("Tomato Control Plane Frontend", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders bootstrap form when no users exist and validates password length", async () => {
+  it("renders bootstrap form when bootstrap_enabled is true and validates password length", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ needs_bootstrap: true }), {
+      new Response(JSON.stringify({ needs_bootstrap: true, bootstrap_enabled: true }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       }),
@@ -23,6 +23,9 @@ describe("Tomato Control Plane Frontend", () => {
       expect(screen.getByText(/Initialize Administrator Account/i)).toBeInTheDocument();
     });
 
+    fireEvent.change(screen.getByLabelText(/Bootstrap initialization token/i), {
+      target: { value: "bootstrap-secret-123456" },
+    });
     fireEvent.change(screen.getByLabelText(/Work email/i), {
       target: { value: "admin@tomato.ai" },
     });

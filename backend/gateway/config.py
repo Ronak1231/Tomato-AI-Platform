@@ -109,11 +109,21 @@ class Settings(BaseSettings):
     # Budgets & Rate Limiting (M3)
     default_rpm: int | None = Field(default=None, ge=1, le=1_000_000)
     rate_limit_fail_mode: Literal["open", "closed"] = "open"
+    rate_limit_degraded_cap: int = Field(default=20, ge=1, le=1000)
+    reservation_reap_interval_seconds: float = Field(default=30.0, gt=0, le=3600)
     default_max_output_tokens: int = Field(default=4096, ge=1, le=1_000_000)
     budget_reservation_ttl_seconds: int = Field(default=300, ge=30, le=86400)
+    unpriced_model_policy: Literal["estimate", "block"] = "estimate"
+    unpriced_fallback_input_inr_per_mtok: Decimal = Field(
+        default=Decimal("500"), ge=0, le=MAX_PRICE_INR_PER_MTOK, decimal_places=8
+    )
+    unpriced_fallback_output_inr_per_mtok: Decimal = Field(
+        default=Decimal("1500"), ge=0, le=MAX_PRICE_INR_PER_MTOK, decimal_places=8
+    )
 
-    # Cache (M4)
+    # Cache (M4): exact cache may be enabled, semantic matching is off by default.
     cache_enabled: bool = True
+    cache_semantic_enabled: bool = False
     cache_ttl_seconds: int = Field(default=3600, ge=1, le=604_800)
     cache_similarity_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
 
@@ -124,6 +134,7 @@ class Settings(BaseSettings):
     # Control plane & CORS (M8)
     cors_origins: str = ""
     admin_jwt_secret: SecretStr | None = Field(default=None, min_length=32)
+    admin_bootstrap_token: SecretStr | None = Field(default=None, min_length=16)
     admin_bootstrap_email: str | None = None
     admin_bootstrap_password: SecretStr | None = None
 

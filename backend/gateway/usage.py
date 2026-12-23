@@ -192,11 +192,11 @@ def max_candidate_cost_inr(
     input_tokens: int,
     output_tokens: int,
 ) -> Decimal:
-    """Highest conservative cost across candidate models, or 0 if none are priced."""
+    """Highest conservative cost across candidate models, using unknown-pricing fallback."""
     highest = Decimal(0)
     for provider, model in candidates:
         name = provider.name if hasattr(provider, "name") else str(provider)
-        price = price_for(settings, name, model)
+        price = price_for(settings, name, model, allow_fallback=True)
         if price is not None:
             highest = max(highest, price.cost(input_tokens, output_tokens))
     return highest
@@ -212,11 +212,22 @@ class Price:
         return (total / _PER_MTOK).quantize(_COST_STEP, rounding=ROUND_UP)
 
 
-def price_for(settings: Settings, provider: str, model: str) -> Price | None:
+def price_for(
+    settings: Settings, provider: str, model: str, *, allow_fallback: bool = False
+) -> Price | None:
     entry = settings.route_catalog.get(provider, {}).get(model)
-    if entry is None or entry.input_inr_per_mtok is None or entry.output_inr_per_mtok is None:
-        return None
-    return Price(entry.input_inr_per_mtok, entry.output_inr_per_mtok)
+    if (
+        entry is not None
+        and entry.input_inr_per_mtok is not None
+        and entry.output_inr_per_mtok is not None
+    ):
+        return Price(entry.input_inr_per_mtok, entry.output_inr_per_mtok)
+    if allow_fallback and settings.unpriced_model_policy == "estimate":
+        return Price(
+            settings.unpriced_fallback_input_inr_per_mtok,
+            settings.unpriced_fallback_output_inr_per_mtok,
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -559,10 +570,14 @@ class SqlUsageLedger:
             active_tokens = int(active_row["active_tokens"])
 
             inr_exceeded = budget_inr is not None and (
-                budget_inr <= 0 or spent_inr + active_inr + reserved_inr > budget_inr
+                budget_inr <= 0
+                or spent_inr + active_inr >= budget_inr
+                or spent_inr + active_inr + reserved_inr > budget_inr
             )
             tokens_exceeded = token_budget is not None and (
-                token_budget <= 0 or spent_tokens + active_tokens + reserved_tokens > token_budget
+                token_budget <= 0
+                or spent_tokens + active_tokens >= token_budget
+                or spent_tokens + active_tokens + reserved_tokens > token_budget
             )
             if inr_exceeded or tokens_exceeded:
                 reason = "inr_budget_exceeded" if inr_exceeded else "token_budget_exceeded"
@@ -624,6 +639,11 @@ class SqlUsageLedger:
             await connection.execute(statement)
 
     async def reap_expired_reservations(self) -> int:
+        """Atomically reaps expired active reservations and recovers abandoned requests.
+
+        Uses UPDATE ... RETURNING so concurrent application instances never process the same
+        expired reservation twice.
+        """
         now = datetime.now(UTC)
         statement = (
             budget_reservations.update()
@@ -632,10 +652,50 @@ class SqlUsageLedger:
                 budget_reservations.c.expires_at < now,
             )
             .values(status="expired", settled_at=now)
+            .returning(
+                budget_reservations.c.request_id,
+                budget_reservations.c.team_id,
+                budget_reservations.c.budget_month,
+                budget_reservations.c.reserved_inr,
+                budget_reservations.c.reserved_tokens,
+            )
         )
         async with self.engine.begin() as connection:
-            result = await connection.execute(statement)
-            return int(result.rowcount or 0)
+            expired_rows = (await connection.execute(statement)).fetchall()
+            if not expired_rows:
+                return 0
+            req_ids = [r.request_id for r in expired_rows]
+            await connection.execute(
+                budget_events.insert(),
+                [
+                    {
+                        "id": uuid.uuid4(),
+                        "team_id": r.team_id,
+                        "event_type": "expired",
+                        "budget_month": r.budget_month,
+                        "amount_inr": r.reserved_inr,
+                        "tokens": r.reserved_tokens,
+                    }
+                    for r in expired_rows
+                ],
+            )
+            await connection.execute(
+                usage_requests.update()
+                .where(
+                    usage_requests.c.id.in_(req_ids),
+                    usage_requests.c.status == "in_progress",
+                )
+                .values(status="interrupted", completed_at=now)
+            )
+            await connection.execute(
+                usage_attempts.update()
+                .where(
+                    usage_attempts.c.request_id.in_(req_ids),
+                    usage_attempts.c.status.in_(_OPEN),
+                )
+                .values(status="interrupted", cost_basis="unknown", completed_at=now)
+            )
+            return len(expired_rows)
 
     async def team_usage_summary(self, team_id: uuid.UUID, month: date) -> UsageSummary:
         month_start = datetime(month.year, month.month, 1, tzinfo=IST).astimezone(UTC)
@@ -816,6 +876,49 @@ class SqlUsageLedger:
         )
 
 
+class ReservationReaper:
+    """Periodic background worker that recovers expired budget reservations and stuck requests."""
+
+    def __init__(self, ledger: SqlUsageLedger, interval_seconds: float = 30.0) -> None:
+        self._ledger = ledger
+        self._interval = interval_seconds
+        self._task: asyncio.Task[None] | None = None
+        self.total_reaped = 0
+        self.error_count = 0
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._loop())
+
+    async def reap_once(self) -> int:
+        try:
+            count = await self._ledger.reap_expired_reservations()
+            self.total_reaped += count
+            if count > 0:
+                structlog.get_logger("gateway.usage").info("reservations_reaped", count=count)
+            return count
+        except Exception as error:
+            self.error_count += 1
+            structlog.get_logger("gateway.usage").warning(
+                "reservation_reap_failed", error_type=type(error).__name__
+            )
+            return 0
+
+    async def _loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._interval)
+            await self.reap_once()
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+
 class RequestRecorder:
     """Writes the ledger for one request. It is the executor's attempt log."""
 
@@ -836,9 +939,16 @@ class RequestRecorder:
     ) -> None:
         self._ledger = ledger
         self._settings = settings
+        self._has_inr_budget = key.budget_inr is not None
         self._started = datetime.now(UTC)
         self._trace: dict[str, Any] = {}
         self._attempt_count = 0
+        self._total_input_tokens = 0
+        self._total_output_tokens = 0
+        self._total_tokens = 0
+        self._total_cost_inr = Decimal(0)
+        self._has_cost = False
+        self._has_tokens = False
         self._record = RequestRecord(
             uuid.uuid4(),
             key.team_id,
@@ -853,8 +963,26 @@ class RequestRecorder:
             prompt_version=prompt_version,
         )
 
+    @property
+    def request_id(self) -> uuid.UUID:
+        return self._record.id
+
     def set_trace(self, **kwargs: Any) -> None:
         self._trace.update(kwargs)
+
+    def add_attempt_totals(self, tokens: Tokens | None, cost_inr: Decimal | None) -> None:
+        if tokens is not None:
+            self._has_tokens = True
+            self._total_input_tokens += tokens.input
+            self._total_output_tokens += tokens.output
+            self._total_tokens += tokens.total
+            self._trace["input_tokens"] = self._total_input_tokens
+            self._trace["output_tokens"] = self._total_output_tokens
+            self._trace["total_tokens"] = self._total_tokens
+        if cost_inr is not None:
+            self._has_cost = True
+            self._total_cost_inr += cost_inr
+            self._trace["cost_inr"] = self._total_cost_inr
 
     async def start(self) -> None:
         await self._require(self._ledger.create_request(self._record))
@@ -884,25 +1012,38 @@ class RequestRecorder:
 
     async def begin(self, provider: str, model: str, number: int) -> "AttemptRecorder":
         """Records an attempt before the provider is called. If that fails, no call is made."""
-        self._attempt_count = max(self._attempt_count, number)
+        del number  # monotonic per-request numbering prevents collisions across repair retries
+        self._attempt_count += 1
+        attempt_number = self._attempt_count
         self._trace["provider"] = provider
         self._trace["model"] = model
-        self._trace["fallback_used"] = self._attempt_count > 1
+        self._trace["fallback_used"] = attempt_number > 1
+        catalog_price = price_for(self._settings, provider, model)
+        fallback_price = (
+            price_for(self._settings, provider, model, allow_fallback=True)
+            if catalog_price is None and self._has_inr_budget
+            else None
+        )
+        attempt_price = catalog_price if catalog_price is not None else fallback_price
+        is_estimated_price = catalog_price is None and fallback_price is not None
         attempt = AttemptRecord(
             id=uuid.uuid4(),
             request_id=self._record.id,
             team_id=self._record.team_id,
-            attempt_number=number,
+            attempt_number=attempt_number,
             provider=provider,
             model=model,
-            price=price_for(self._settings, provider, model),
+            price=attempt_price,
             budget_month=budget_month(datetime.now(UTC)),
         )
-        recorder = AttemptRecorder(self, attempt)
+        recorder = AttemptRecorder(self, attempt, estimated_price=is_estimated_price)
         try:
             await self._require(self._ledger.reserve_attempt(attempt))
             if not await self._require(self._ledger.mark_dispatched(attempt.id)):
                 raise ApiError(503, "usage_store_unavailable", "The service is unavailable.")
+        except ApiError:
+            await recorder.not_sent()
+            raise
         except BaseException:
             await recorder.not_sent()
             raise
@@ -977,9 +1118,12 @@ class RequestRecorder:
 class AttemptRecorder:
     """One provider attempt. Only the first of the finishing calls has an effect."""
 
-    def __init__(self, request: RequestRecorder, attempt: AttemptRecord) -> None:
+    def __init__(
+        self, request: RequestRecorder, attempt: AttemptRecord, *, estimated_price: bool = False
+    ) -> None:
         self._request = request
         self._attempt = attempt
+        self._estimated_price = estimated_price
         self._tokens: Tokens | None = None
         self._reported_model: str | None = None
         self._done = False
@@ -990,8 +1134,8 @@ class AttemptRecorder:
         if isinstance(model, str):
             self._reported_model = model[:200]
 
-    async def succeeded(self) -> None:
-        if await self._finish("succeeded"):
+    async def succeeded(self, *, finalize_request: bool = True) -> None:
+        if await self._finish("succeeded") and finalize_request:
             await self._request.finish("succeeded")
 
     async def failed(self, failure: Failure, *, output_started: bool = False) -> None:
@@ -1018,16 +1162,10 @@ class AttemptRecorder:
         if status in ("rejected", "released"):
             cost, basis = Decimal(0), "not_billed"
         elif tokens is not None and price is not None:
-            cost, basis = price.cost(tokens.input, tokens.output), "provider_usage"
+            cost = price.cost(tokens.input, tokens.output)
+            basis = "estimated" if self._estimated_price else "provider_usage"
         outcome = Outcome(status, basis, tokens, cost, error_kind, self._reported_model)
-        if tokens is not None:
-            self._request.set_trace(
-                input_tokens=tokens.input,
-                output_tokens=tokens.output,
-                total_tokens=tokens.total,
-            )
-        if cost is not None:
-            self._request.set_trace(cost_inr=cost)
+        self._request.add_attempt_totals(tokens, cost)
         if error_kind is not None:
             self._request.set_trace(error_code=error_kind)
         await self._request.settle(self._attempt.id, outcome)

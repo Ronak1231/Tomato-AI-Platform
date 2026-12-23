@@ -18,8 +18,14 @@ interface AuthContextValue {
   user: User | null;
   loading: boolean;
   needsBootstrap: boolean;
+  bootstrapEnabled: boolean;
   login: (email: string, password: string) => Promise<void>;
-  bootstrap: (email: string, name: string, password: string) => Promise<void>;
+  bootstrap: (
+    email: string,
+    name: string,
+    password: string,
+    bootstrapToken: string,
+  ) => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
 }
@@ -30,12 +36,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
+  const [bootstrapEnabled, setBootstrapEnabled] = useState(false);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const status = await apiRequest<{ needs_bootstrap: boolean }>("/api/auth/status");
+      const status = await apiRequest<{ needs_bootstrap: boolean; bootstrap_enabled?: boolean }>(
+        "/api/auth/status",
+      );
       setNeedsBootstrap(status.needs_bootstrap);
+      setBootstrapEnabled(Boolean(status.bootstrap_enabled));
       if (getStoredToken()) {
         const me = await apiRequest<User>("/api/auth/me");
         setUser(me);
@@ -67,10 +77,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setNeedsBootstrap(false);
   };
 
-  const bootstrap = async (email: string, name: string, password: string) => {
+  const bootstrap = async (
+    email: string,
+    name: string,
+    password: string,
+    bootstrapToken: string,
+  ) => {
     const res = await apiRequest<{ access_token: string; user: User }>("/api/auth/bootstrap", {
       method: "POST",
-      body: JSON.stringify({ email, name, password }),
+      body: JSON.stringify({ email, name, password, bootstrap_token: bootstrapToken }),
     });
     setStoredToken(res.access_token);
     setUser(res.user);
@@ -89,7 +104,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ user, loading, needsBootstrap, login, bootstrap, logout, refresh }}
+      value={{
+        user,
+        loading,
+        needsBootstrap,
+        bootstrapEnabled,
+        login,
+        bootstrap,
+        logout,
+        refresh,
+      }}
     >
       {children}
     </AuthContext.Provider>
