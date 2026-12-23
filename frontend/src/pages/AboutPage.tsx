@@ -11,6 +11,7 @@ import {
   LayoutDashboard,
   Settings as SettingsIcon,
   Shield,
+  Sparkles,
   Users,
   Wallet,
 } from "lucide-react";
@@ -130,6 +131,13 @@ const TAB_GUIDE = [
         icon: Bot,
         summary:
           "A built-in customer refund assistant that calls LLMs only through the Tomato gateway so you can test tools, routing, budgets, and traces live.",
+      },
+      {
+        to: "/sample-app",
+        title: "Sample Client App",
+        icon: Sparkles,
+        summary:
+          "A standalone product-team demo site where evaluators paste a Team API key copied from Teams & Keys, run live AI chats or PII/cache tests, and inspect usage back in the console.",
       },
       {
         to: "/settings",

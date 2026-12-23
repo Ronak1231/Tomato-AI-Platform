@@ -6,6 +6,7 @@ import {
   Bot,
   Cpu,
   Database,
+  ExternalLink,
   FileCode2,
   FlaskConical,
   Info,
@@ -14,6 +15,7 @@ import {
   Menu,
   Settings as SettingsIcon,
   Shield,
+  Sparkles,
   Users,
   Wallet,
   X,
@@ -45,6 +47,7 @@ const NAV_GROUPS = [
       { to: "/prompts", label: "Prompt Registry", icon: FileCode2 },
       { to: "/evaluations", label: "Evaluations", icon: FlaskConical },
       { to: "/refund-agent", label: "Refund Agent", icon: Bot },
+      { to: "/sample-app", label: "Sample Client App", icon: Sparkles },
       { to: "/settings", label: "Settings", icon: SettingsIcon },
       { to: "/about", label: "About", icon: Info },
     ],
@@ -131,6 +134,15 @@ export function Layout({ children }: { children: ReactNode }) {
             </span>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <a
+              href="/sample-app"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-secondary btn-sm"
+              style={{ textDecoration: "none" }}
+            >
+              <ExternalLink size={13} /> Sample Client Site
+            </a>
             <span className="badge badge-success">Gateway Online</span>
             <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
               {user?.email}

@@ -15,6 +15,7 @@ import { TracingPage } from "./pages/TracingPage";
 import { RefundAgentPage } from "./pages/RefundAgentPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { AboutPage } from "./pages/AboutPage";
+import { SampleSitePage } from "./pages/SampleSitePage";
 
 function ProtectedRoutes() {
   const { user, loading } = useAuth();
@@ -56,6 +57,7 @@ export function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
+          <Route path="/sample-app" element={<SampleSitePage />} />
           <Route path="/*" element={<ProtectedRoutes />} />
         </Routes>
       </BrowserRouter>

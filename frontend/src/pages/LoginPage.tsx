@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Link, Navigate, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { ApiClientError } from "../api/client";
 
@@ -202,6 +202,12 @@ export function LoginPage() {
             </button>
           </div>
         )}
+
+        <div style={{ marginTop: 14, textAlign: "center", fontSize: 12 }}>
+          <Link to="/sample-app" style={{ color: "var(--text-secondary)", textDecoration: "underline" }}>
+            Already have a Team API Key? Open Sample Client App →
+          </Link>
+        </div>
       </div>
     </div>
   );

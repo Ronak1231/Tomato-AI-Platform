@@ -242,4 +242,54 @@ describe("Tomato Control Plane Frontend", () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("lets evaluators paste a team API key on /sample-app and inspect live gateway headers & tokens", async () => {
+    window.history.pushState({}, "", "/sample-app");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(JSON.stringify({ needs_bootstrap: false, bootstrap_enabled: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v1/chat/completions")) {
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-demo",
+            model: "openai/gpt-oss-20b",
+            choices: [{ message: { role: "assistant", content: "Sample reply from Tomato Gateway!" } }],
+            usage: { prompt_tokens: 18, completion_tokens: 7, total_tokens: 25 },
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Request-ID": "req-sample-123",
+              "X-Tomato-Cache": "MISS",
+              "X-RateLimit-Remaining": "59",
+              "X-RateLimit-Limit": "60",
+            },
+          },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(<App />);
+    expect(await screen.findByText(/TomatoShop AI Copilot/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Gateway Base URL/i), {
+      target: { value: "https://tomato-ai-gateway-3eb4.onrender.com" },
+    });
+    fireEvent.change(screen.getByLabelText(/Team API Key/i), {
+      target: { value: "tap_test_key_123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Send via Tomato Gateway/i }));
+
+    expect(await screen.findByText(/Sample reply from Tomato Gateway!/i)).toBeInTheDocument();
+    expect(screen.getByText("req-sample-123")).toBeInTheDocument();
+    expect(screen.getByText("MISS")).toBeInTheDocument();
+    expect(screen.getByText("18 / 7 / 25")).toBeInTheDocument();
+  });
 });
