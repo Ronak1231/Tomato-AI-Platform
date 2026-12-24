@@ -481,12 +481,37 @@ class SqlExperimentStore:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
         self._skip_until: float = 0.0
+        self._schema_ready: bool = False
 
     def _mark_missing_tables(self, event_name: str, error: Exception) -> None:
         self._skip_until = time.monotonic() + 60.0
         structlog.get_logger("gateway.experiments").warning(
             event_name, error_type=type(error).__name__
         )
+
+    async def ensure_tables(self) -> None:
+        if self._schema_ready:
+            return
+        try:
+            async with self.engine.begin() as conn:
+                await conn.run_sync(
+                    lambda sync_conn: metadata.create_all(
+                        sync_conn,
+                        tables=[ab_experiments, ab_observations, shadow_policies, shadow_results],
+                        checkfirst=True,
+                    )
+                )
+            self._schema_ready = True
+            self._skip_until = 0.0
+        except Exception as error:
+            structlog.get_logger("gateway.experiments").warning(
+                "experiment_tables_init_failed", error_type=type(error).__name__
+            )
+            raise ApiError(
+                503,
+                "migration_required",
+                "A/B & Shadow database tables are missing. Run Alembic migration 0009.",
+            ) from None
 
     @staticmethod
     def _exp_from_row(row: Any) -> AbExperiment:
@@ -574,6 +599,7 @@ class SqlExperimentStore:
         variant_b_model: str,
         traffic_b_pct: int,
     ) -> AbExperiment:
+        await self.ensure_tables()
         exp_id = uuid.uuid4()
         async with self.engine.begin() as conn:
             # Deactivate prior active experiment for the same scope to keep routing unambiguous.
@@ -749,6 +775,7 @@ class SqlExperimentStore:
         candidate_provider: str,
         candidate_model: str,
     ) -> ShadowPolicy:
+        await self.ensure_tables()
         async with self.engine.begin() as conn:
             cond = (
                 shadow_policies.c.team_id == team_id

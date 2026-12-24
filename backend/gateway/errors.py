@@ -4,6 +4,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
 class ApiError(Exception):
@@ -67,6 +68,39 @@ async def _unexpected_error(_: Request, error: Exception) -> JSONResponse:
         error_body(500, "internal_error", "An internal server error occurred."),
         500,
     )
+
+
+class UnhandledJsonMiddleware:
+    """Turns unexpected route exceptions into JSON 500s inside CORSMiddleware."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracked_send)
+        except Exception as error:
+            structlog.get_logger("gateway.error").exception(
+                "unhandled_exception", error_type=type(error).__name__
+            )
+            if started:
+                raise
+            response = JSONResponse(
+                error_body(500, "internal_error", "An internal server error occurred."),
+                500,
+            )
+            await response(scope, receive, send)
 
 
 def install_error_handlers(app: FastAPI) -> None:

@@ -417,3 +417,36 @@ def test_ab_routing_splits_traffic_records_metrics_and_shadow_traffic_runs_async
         assert rep["candidate_success_rate"] == 1.0
         assert rep["comparisons"][0]["candidate_provider"] == "groq"
         assert rep["comparisons"][0]["similarity_score"] > 0.3
+
+
+def test_unhandled_error_preserves_cors_headers(
+    user_store: MemoryUserStore,
+    experiment_store: MemoryExperimentStore,
+) -> None:
+    origin = "https://tomato-ai-platform-chi.vercel.app"
+    settings = _settings(cors_origins=origin)
+    app = create_app(settings)
+
+    async def seed() -> None:
+        await user_store.create_user(
+            "admin@tomato.ai", "Admin", hash_password("StrongPass123!"), "admin"
+        )
+
+    asyncio.run(seed())
+
+    async def boom(**_kwargs: Any) -> Any:
+        raise RuntimeError("simulated db schema failure")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        tok = client.post(
+            "/api/auth/login",
+            json={"email": "admin@tomato.ai", "password": "StrongPass123!"},
+        ).json()["access_token"]
+        app.state.experiment_store.list_experiments = boom  # type: ignore[method-assign]
+        res = client.get(
+            "/admin/v1/experiments",
+            headers={"Authorization": f"Bearer {tok}", "Origin": origin},
+        )
+        assert res.status_code == 500
+        assert res.headers.get("access-control-allow-origin") == origin
+        assert res.json()["error"]["code"] == "internal_error"

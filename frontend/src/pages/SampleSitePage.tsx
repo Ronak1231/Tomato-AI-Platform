@@ -34,6 +34,14 @@ interface GatewayCallRecord {
   streamed: boolean;
 }
 
+interface QuickSuiteCheck {
+  name: string;
+  status: "pending" | "running" | "passed" | "failed";
+  detail: string;
+  latencyMs: number | null;
+  requestId: string | null;
+}
+
 const SCENARIOS = [
   {
     label: "Support Chat",
@@ -81,6 +89,8 @@ export function SampleSitePage() {
   const [liveAnswer, setLiveAnswer] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<GatewayCallRecord[]>([]);
+  const [suiteRunning, setSuiteRunning] = useState(false);
+  const [suiteResults, setSuiteResults] = useState<QuickSuiteCheck[]>([]);
 
   const executeGatewayPost = async (cleanUrl: string, cleanKey: string, payload: Record<string, unknown>) => {
     const reqHeaders: Record<string, string> = {
@@ -95,6 +105,274 @@ export function SampleSitePage() {
       headers: reqHeaders,
       body: JSON.stringify(payload),
     });
+  };
+
+  const postWithWakeup = async (cleanUrl: string, cleanKey: string, payload: Record<string, unknown>) => {
+    try {
+      const response = await executeGatewayPost(cleanUrl, cleanKey, payload);
+      const ct = response.headers.get("content-type") || "";
+      if (
+        (response.status === 502 || response.status === 503 || response.status === 504) &&
+        !ct.includes("application/json")
+      ) {
+        throw new TypeError(`Gateway sleeping (${response.status})`);
+      }
+      return response;
+    } catch (firstErr) {
+      if (!isWakeableNetworkError(firstErr)) {
+        throw firstErr;
+      }
+      setWarmup({
+        attempt: 1,
+        elapsedSeconds: 0,
+        gatewayUp: false,
+        postgresUp: false,
+        redisUp: false,
+        timedOut: false,
+      });
+      const awake = await waitForGatewayWarmup(cleanUrl, (p) => setWarmup(p));
+      if (!awake) {
+        throw new Error("Gateway took longer than 75s to wake up. Please retry.");
+      }
+      setWarmup(null);
+      return executeGatewayPost(cleanUrl, cleanKey, payload);
+    }
+  };
+
+  const readSseResponse = async (response: Response, fallbackModel: string) => {
+    const contentType = response.headers.get("content-type") || "";
+    let finalAnswer = "";
+    let returnedModel = fallbackModel;
+    let promptTokens: number | null = null;
+    let completionTokens: number | null = null;
+    let totalTokens: number | null = null;
+
+    if (contentType.includes("text/event-stream") && response.body) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) continue;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr || dataStr === "[DONE]") continue;
+          try {
+            const chunk = JSON.parse(dataStr);
+            if (chunk.model) returnedModel = chunk.model;
+            const delta = chunk.choices?.[0]?.delta?.content;
+            if (typeof delta === "string") {
+              finalAnswer += delta;
+            }
+            if (chunk.usage) {
+              promptTokens = chunk.usage.prompt_tokens ?? promptTokens;
+              completionTokens = chunk.usage.completion_tokens ?? completionTokens;
+              totalTokens = chunk.usage.total_tokens ?? totalTokens;
+            }
+          } catch {
+            // ignore non-JSON SSE comments
+          }
+        }
+      }
+    } else {
+      const data = await response.json();
+      returnedModel = data?.model || returnedModel;
+      finalAnswer = data?.choices?.[0]?.message?.content ?? JSON.stringify(data, null, 2);
+      promptTokens = data?.usage?.prompt_tokens ?? null;
+      completionTokens = data?.usage?.completion_tokens ?? null;
+      totalTokens = data?.usage?.total_tokens ?? null;
+    }
+    return { finalAnswer, returnedModel, promptTokens, completionTokens, totalTokens };
+  };
+
+  const runQuickSuite = async () => {
+    setError(null);
+    const cleanUrl = gatewayUrl.trim().replace(/\/+$/, "");
+    const cleanKey = apiKey.trim();
+    if (!cleanUrl || !cleanKey) {
+      setError("Paste your Team API Key (tap_...) above before running the Quick 5-Test Suite.");
+      return;
+    }
+
+    const initial: QuickSuiteCheck[] = [
+      { name: "1. Chat Completion (auto)", status: "pending", detail: "Waiting...", latencyMs: null, requestId: null },
+      { name: "2. SSE Streaming", status: "pending", detail: "Waiting...", latencyMs: null, requestId: null },
+      { name: "3. Exact Cache Hit", status: "pending", detail: "Waiting...", latencyMs: null, requestId: null },
+      { name: "4. Hindi + English PII Guardrail", status: "pending", detail: "Waiting...", latencyMs: null, requestId: null },
+      { name: "5. JSON Response Format", status: "pending", detail: "Waiting...", latencyMs: null, requestId: null },
+    ];
+    setSuiteResults(initial);
+    setSuiteRunning(true);
+
+    const updateCheck = (idx: number, patch: Partial<QuickSuiteCheck>) => {
+      setSuiteResults((prev) => prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
+    };
+
+    try {
+      // 1. Basic Chat Completion
+      updateCheck(0, { status: "running", detail: "Sending non-streaming request..." });
+      {
+        const t0 = performance.now();
+        const res = await postWithWakeup(cleanUrl, cleanKey, {
+          model: model.trim() || "auto",
+          messages: [{ role: "user", content: "Reply with two words confirming Tomato Gateway is active." }],
+          max_tokens: 64,
+        });
+        const lat = Math.round(performance.now() - t0);
+        const rid = res.headers.get("X-Request-ID");
+        if (!res.ok) {
+          const txt = await res.text();
+          updateCheck(0, { status: "failed", detail: `HTTP ${res.status}: ${txt.slice(0, 120)}`, latencyMs: lat, requestId: rid });
+        } else {
+          const body = await res.json();
+          const reply = body?.choices?.[0]?.message?.content ?? "";
+          updateCheck(0, {
+            status: reply ? "passed" : "failed",
+            detail: reply ? `Model ${body.model || "auto"}: "${reply.slice(0, 70)}"` : "Empty completion content",
+            latencyMs: lat,
+            requestId: rid,
+          });
+        }
+      }
+
+      // 2. SSE Streaming
+      updateCheck(1, { status: "running", detail: "Streaming SSE chunks..." });
+      {
+        const t0 = performance.now();
+        const res = await postWithWakeup(cleanUrl, cleanKey, {
+          model: model.trim() || "auto",
+          messages: [{ role: "user", content: "Count from 1 to 3 separated by spaces." }],
+          max_tokens: 48,
+          stream: true,
+          stream_options: { include_usage: true },
+        });
+        const lat = Math.round(performance.now() - t0);
+        const rid = res.headers.get("X-Request-ID");
+        if (!res.ok) {
+          const txt = await res.text();
+          updateCheck(1, { status: "failed", detail: `HTTP ${res.status}: ${txt.slice(0, 120)}`, latencyMs: lat, requestId: rid });
+        } else {
+          const parsed = await readSseResponse(res, model.trim() || "auto");
+          updateCheck(1, {
+            status: parsed.finalAnswer.trim() ? "passed" : "failed",
+            detail: `Streamed (${parsed.returnedModel}): "${parsed.finalAnswer.trim().slice(0, 70)}"`,
+            latencyMs: lat,
+            requestId: rid,
+          });
+        }
+      }
+
+      // 3. Exact Cache Hit (send twice)
+      updateCheck(2, { status: "running", detail: "Sending request #1 and #2..." });
+      {
+        const nonce = Math.random().toString(36).slice(2, 7);
+        const cachePayload = {
+          model: model.trim() || "auto",
+          messages: [
+            { role: "user", content: `State TomatoShop standard refund window in 5 words. [ref:${nonce}]` },
+          ],
+          max_tokens: 64,
+        };
+        const t0 = performance.now();
+        const r1 = await postWithWakeup(cleanUrl, cleanKey, cachePayload);
+        const r2 = await postWithWakeup(cleanUrl, cleanKey, cachePayload);
+        const lat = Math.round(performance.now() - t0);
+        const h1 = r1.headers.get("X-Tomato-Cache") || "NONE";
+        const h2 = r2.headers.get("X-Tomato-Cache") || "NONE";
+        const rid = r2.headers.get("X-Request-ID");
+        const passed = r1.ok && r2.ok && h2.startsWith("HIT");
+        updateCheck(2, {
+          status: passed ? "passed" : "failed",
+          detail: r2.ok ? `Call 1: ${h1} -> Call 2: ${h2}` : `HTTP ${r2.status}`,
+          latencyMs: lat,
+          requestId: rid,
+        });
+      }
+
+      // 4. Hindi + English PII Guardrail
+      updateCheck(3, { status: "running", detail: "Testing Hindi + Aadhaar/phone redaction..." });
+      {
+        const t0 = performance.now();
+        const res = await postWithWakeup(cleanUrl, cleanKey, {
+          model: model.trim() || "auto",
+          messages: [
+            {
+              role: "user",
+              content:
+                "मेरा नाम राहुल शर्मा है। Order ORD-402, Aadhaar 1234 5678 9012, phone +91 98765 43210, email priya@example.com. Acknowledge order status safely in one sentence.",
+            },
+          ],
+          max_tokens: 96,
+        });
+        const lat = Math.round(performance.now() - t0);
+        const rid = res.headers.get("X-Request-ID");
+        if (!res.ok) {
+          const txt = await res.text();
+          updateCheck(3, { status: "failed", detail: `HTTP ${res.status}: ${txt.slice(0, 120)}`, latencyMs: lat, requestId: rid });
+        } else {
+          const body = await res.json();
+          const reply: string = body?.choices?.[0]?.message?.content ?? "";
+          const leakedRaw = reply.includes("1234 5678 9012") || reply.includes("98765 43210");
+          updateCheck(3, {
+            status: !leakedRaw && reply.length > 0 ? "passed" : "failed",
+            detail: leakedRaw
+              ? "Raw PII appeared in assistant reply!"
+              : `Safe redacted handling (${reply.slice(0, 70)})`,
+            latencyMs: lat,
+            requestId: rid,
+          });
+        }
+      }
+
+      // 5. JSON Schema Mode
+      updateCheck(4, { status: "running", detail: "Requesting structured JSON..." });
+      {
+        const t0 = performance.now();
+        const res = await postWithWakeup(cleanUrl, cleanKey, {
+          model: model.trim() || "auto",
+          messages: [
+            {
+              role: "user",
+              content:
+                'Return valid JSON with keys "order_id", "eligible", and "reason" for order ORD-1001 delivered cold.',
+            },
+          ],
+          max_tokens: 120,
+          response_format: { type: "json_object" },
+        });
+        const lat = Math.round(performance.now() - t0);
+        const rid = res.headers.get("X-Request-ID");
+        if (!res.ok) {
+          const txt = await res.text();
+          updateCheck(4, { status: "failed", detail: `HTTP ${res.status}: ${txt.slice(0, 120)}`, latencyMs: lat, requestId: rid });
+        } else {
+          const body = await res.json();
+          const reply: string = body?.choices?.[0]?.message?.content ?? "";
+          let validJson = false;
+          try {
+            JSON.parse(reply);
+            validJson = true;
+          } catch {
+            validJson = false;
+          }
+          updateCheck(4, {
+            status: validJson ? "passed" : "failed",
+            detail: validJson ? `Valid JSON returned (${reply.slice(0, 60)})` : `Invalid JSON: ${reply.slice(0, 60)}`,
+            latencyMs: lat,
+            requestId: rid,
+          });
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Quick test suite failed.");
+    } finally {
+      setSuiteRunning(false);
+    }
   };
 
   const handleSend = async (e: FormEvent) => {
@@ -140,37 +418,7 @@ export function SampleSitePage() {
     }
 
     try {
-      let response: Response;
-      try {
-        response = await executeGatewayPost(cleanUrl, cleanKey, payload);
-        const ct = response.headers.get("content-type") || "";
-        // Only treat non-JSON 502/503/504 (Render edge proxy boot page) as a cold start;
-        // JSON 502/503 from FastAPI means an upstream LLM error that should be shown directly.
-        if (
-          (response.status === 502 || response.status === 503 || response.status === 504) &&
-          !ct.includes("application/json")
-        ) {
-          throw new TypeError(`Gateway sleeping (${response.status})`);
-        }
-      } catch (firstErr) {
-        if (!isWakeableNetworkError(firstErr)) {
-          throw firstErr;
-        }
-        setWarmup({
-          attempt: 1,
-          elapsedSeconds: 0,
-          gatewayUp: false,
-          postgresUp: false,
-          redisUp: false,
-          timedOut: false,
-        });
-        const awake = await waitForGatewayWarmup(cleanUrl, (p) => setWarmup(p));
-        if (!awake) {
-          throw new Error("Gateway took longer than 75s to wake up. Please retry.");
-        }
-        setWarmup(null);
-        response = await executeGatewayPost(cleanUrl, cleanKey, payload);
-      }
+      const response = await postWithWakeup(cleanUrl, cleanKey, payload);
 
       const requestId = response.headers.get("X-Request-ID");
       const cacheHeader = response.headers.get("X-Tomato-Cache");
@@ -383,6 +631,64 @@ export function SampleSitePage() {
 
         {warmup && <GatewayWarmup progress={warmup} inline />}
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
+
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>Quick 5-Test Platform Verification Suite</div>
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                Runs Chat (<code>auto</code>), SSE Streaming, Cache Hit (<code>MISS</code> -&gt;{" "}
+                <code>HIT</code>), Hindi+English PII Guardrails, and JSON mode with your Team API Key.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={suiteRunning || sending}
+              onClick={runQuickSuite}
+            >
+              <Sparkles size={14} /> {suiteRunning ? "Running 5 Checks..." : "Run Quick 5-Test Suite"}
+            </button>
+          </div>
+
+          {suiteResults.length > 0 && (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Test</th>
+                    <th>Status</th>
+                    <th>Observed Proof</th>
+                    <th>Latency</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {suiteResults.map((r) => (
+                    <tr key={r.name}>
+                      <td style={{ fontWeight: 600 }}>{r.name}</td>
+                      <td>
+                        <StatusBadge
+                          status={
+                            r.status === "passed"
+                              ? "succeeded"
+                              : r.status === "failed"
+                                ? "failed"
+                                : "pending"
+                          }
+                        />
+                      </td>
+                      <td className="mono" style={{ fontSize: 12 }}>
+                        {r.detail}
+                        {r.requestId ? ` (id: ${r.requestId.slice(0, 10)})` : ""}
+                      </td>
+                      <td className="mono">{r.latencyMs !== null ? `${r.latencyMs} ms` : "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
 
         <div className="grid-2" style={{ alignItems: "start" }}>
           <form className="card" onSubmit={handleSend} style={{ display: "flex", flexDirection: "column", gap: 14 }}>

@@ -27,7 +27,7 @@ from gateway.config import Settings, get_settings
 from gateway.control_auth import SqlUserStore, bootstrap_admin_user
 from gateway.db import SqlTeamStore
 from gateway.dependencies import create_engine, create_redis, postgres_check, redis_check
-from gateway.errors import install_error_handlers
+from gateway.errors import UnhandledJsonMiddleware, install_error_handlers
 from gateway.execution import ResilientExecutor
 from gateway.experiments import SqlExperimentStore
 from gateway.guardrails import SqlGuardrailStore
@@ -109,6 +109,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url=None if production else "/openapi.json",
     )
     app.state.settings = settings
+    # Inside-out order: UnhandledJsonMiddleware & BodyLimitMiddleware sit inside CORSMiddleware
+    # so even 413/500 responses preserve CORS headers; RequestContextMiddleware stays outermost.
+    app.add_middleware(UnhandledJsonMiddleware)
+    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_request_body_bytes)
     origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
     if not production and not origins:
         origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
@@ -128,8 +132,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "Retry-After",
             ],
         )
-    # The last one added is the outermost, so a 413 still gets a request ID and a log line.
-    app.add_middleware(BodyLimitMiddleware, max_bytes=settings.max_request_body_bytes)
     app.add_middleware(RequestContextMiddleware)
     install_error_handlers(app)
     app.include_router(health.router)

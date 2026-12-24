@@ -409,7 +409,7 @@ describe("Tomato Control Plane Frontend", () => {
 
     expect(await screen.findByText(/Sample reply from Tomato Gateway!/i)).toBeInTheDocument();
     expect(screen.getByText("req-sample-123")).toBeInTheDocument();
-    expect(screen.getByText("MISS")).toBeInTheDocument();
+    expect(screen.getAllByText("MISS").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("18 / 7 / 25")).toBeInTheDocument();
   });
 
@@ -454,5 +454,190 @@ describe("Tomato Control Plane Frontend", () => {
       ),
     );
     expect(await screen.findByText(/Sign in to Control Plane/i)).toBeInTheDocument();
+  });
+
+  it("lets evaluators run one-click quick evaluations and inspect item outputs", async () => {
+    setStoredToken("jwt.eval.token");
+    window.history.pushState({}, "", "/evaluations");
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method || "GET").toUpperCase();
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(JSON.stringify({ needs_bootstrap: false, bootstrap_enabled: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/auth/me")) {
+        return new Response(
+          JSON.stringify({
+            id: "u1",
+            email: "admin@tomato.ai",
+            name: "Admin",
+            role: "admin",
+            team_id: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/admin/v1/prompts")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/evaluations/datasets") && method === "GET") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/evaluations/datasets") && method === "POST") {
+        return new Response(JSON.stringify({ id: "ds-quick-1" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/evaluations/runs") && method === "GET") {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/evaluations/runs") && method === "POST") {
+        return new Response(JSON.stringify({ id: "run-quick-1", status: "completed" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/admin/v1/evaluations/runs/run-quick-1")) {
+        return new Response(
+          JSON.stringify({
+            id: "run-quick-1",
+            name: "Quick Refund Triage Check",
+            status: "completed",
+            models: ["auto"],
+            summary: {
+              auto: {
+                model: "auto",
+                prompt_version: null,
+                total: 2,
+                passed: 2,
+                accuracy: 1,
+                avg_score: 1,
+                avg_latency_ms: 140.5,
+                total_cost_inr: "0.0200",
+                total_tokens: 90,
+              },
+            },
+            created_at: "2026-12-24T00:00:00Z",
+            results: [
+              {
+                id: "res-1",
+                item_index: 0,
+                model: "auto",
+                prompt_version: null,
+                output_text: "APPROVE refund immediately due to cold delivery.",
+                expected_text: "approve",
+                passed: true,
+                score: 1,
+                latency_ms: 130,
+                cost_inr: "0.0100",
+                tokens: 45,
+                error: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(<App />);
+    expect(await screen.findByText(/Quick Sample Evaluations/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Run Quick Refund Triage \(2 items\)/i }));
+
+    expect(await screen.findByText(/Run Item Outputs — Quick Refund Triage Check/i)).toBeInTheDocument();
+    expect(screen.getByText(/APPROVE refund immediately/i)).toBeInTheDocument();
+  });
+
+  it("runs the 5-check quick verification suite on /sample-app", async () => {
+    window.history.pushState({}, "", "/sample-app");
+    let callCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/auth/status")) {
+        return new Response(JSON.stringify({ needs_bootstrap: false, bootstrap_enabled: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v1/chat/completions")) {
+        callCount += 1;
+        const body = JSON.parse(String(init?.body || "{}"));
+        if (body.stream) {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'data: {"model":"openai/gpt-oss-20b","choices":[{"delta":{"content":"1 2 3"}}]}\n\n',
+                ),
+              );
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream",
+              "X-Request-ID": `req-suite-${callCount}`,
+            },
+          });
+        }
+        if (body.response_format?.type === "json_object") {
+          return new Response(
+            JSON.stringify({
+              model: "openai/gpt-oss-20b",
+              choices: [{ message: { content: '{"order_id":"ORD-1001","eligible":true}' } }],
+            }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json", "X-Request-ID": `req-suite-${callCount}` },
+            },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            model: "openai/gpt-oss-20b",
+            choices: [{ message: { content: "Gateway active" } }],
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Request-ID": `req-suite-${callCount}`,
+              "X-Tomato-Cache": callCount === 4 ? "HIT-EXACT" : "MISS",
+            },
+          },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(<App />);
+    expect(await screen.findByText(/Quick 5-Test Platform Verification Suite/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Team API Key/i), {
+      target: { value: "tap_suite_key_123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Run Quick 5-Test Suite/i }));
+
+    expect(await screen.findByText(/Call 1: MISS -> Call 2: HIT-EXACT/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Valid JSON returned/i)).toBeInTheDocument();
+    expect(screen.getAllByText("succeeded")).toHaveLength(5);
   });
 });
