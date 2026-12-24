@@ -339,7 +339,12 @@ async def run_refund_agent(
             request_ids.append(req_id)
             resp = await client.post(
                 "/v1/chat/completions",
-                json={"model": body.model, "messages": messages, "tools": REFUND_TOOLS},
+                json={
+                    "model": body.model,
+                    "messages": messages,
+                    "tools": REFUND_TOOLS,
+                    "max_tokens": 512,
+                },
                 headers={**headers, "X-Request-ID": req_id},
             )
             if resp.status_code != 200:
@@ -357,8 +362,14 @@ async def run_refund_agent(
             usage = data.get("usage") or {}
             total_tokens += int(usage.get("total_tokens", 0))
             msg = data["choices"][0]["message"]
-            messages.append(msg)
             calls = msg.get("tool_calls") or []
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": msg.get("content"),
+            }
+            if calls:
+                assistant_msg["tool_calls"] = calls
+            messages.append(assistant_msg)
             if not calls:
                 final_answer = msg.get("content") or ""
                 break

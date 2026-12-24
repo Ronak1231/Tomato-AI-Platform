@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Link } from "react-router-dom";
+import { ArrowRight, RefreshCw } from "lucide-react";
 import { apiRequest } from "../api/client";
 import {
   EmptyState,
@@ -99,6 +100,46 @@ export function DashboardPage() {
       />
 
       <ErrorBanner message={error} onDismiss={() => setError(null)} />
+
+      <div className="card">
+        <div className="card-title">
+          <span>New User Quick Demo Walkthrough (5 Steps)</span>
+          <Link to="/about" className="btn btn-ghost btn-sm" style={{ textDecoration: "none" }}>
+            Full Guide <ArrowRight size={13} />
+          </Link>
+        </div>
+        <div className="grid-kpi" style={{ gap: 10 }}>
+          {[
+            { n: "1", title: "Providers", desc: "Verify Groq & Gemini active", to: "/providers" },
+            { n: "2", title: "Create Team Key", desc: "Set ₹ budget & copy tap_ key", to: "/teams" },
+            { n: "3", title: "Sample App", desc: "Test live chat, cache & PII", to: "/sample-app" },
+            { n: "4", title: "Refund Agent", desc: "Run tool calls via gateway", to: "/refund-agent" },
+            { n: "5", title: "Traces & MCP", desc: "Inspect spend, latency & A/B", to: "/tracing" },
+          ].map((step) => (
+            <Link
+              key={step.n}
+              to={step.to}
+              style={{
+                padding: 12,
+                borderRadius: 8,
+                border: "1px solid var(--border)",
+                background: "var(--surface-muted)",
+                textDecoration: "none",
+                color: "inherit",
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+              }}
+            >
+              <div style={{ fontWeight: 600, fontSize: 13 }}>
+                Step {step.n}: {step.title}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{step.desc}</div>
+            </Link>
+          ))}
+        </div>
+      </div>
+
       {loading && !data ? (
         <LoadingCard label="Loading gateway telemetry..." />
       ) : data ? (

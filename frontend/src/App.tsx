@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { Layout } from "./components/Layout";
+import { GatewayWarmup } from "./components/GatewayWarmup";
 import { LoginPage } from "./pages/LoginPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { TeamsPage } from "./pages/TeamsPage";
@@ -19,7 +20,10 @@ import { SampleSitePage } from "./pages/SampleSitePage";
 import { ExperimentsPage } from "./pages/ExperimentsPage";
 
 function ProtectedRoutes() {
-  const { user, loading } = useAuth();
+  const { user, loading, warmingUp, refresh } = useAuth();
+  if (warmingUp) {
+    return <GatewayWarmup progress={warmingUp} onRetry={() => void refresh()} />;
+  }
   if (loading) {
     return (
       <div className="auth-wrap">

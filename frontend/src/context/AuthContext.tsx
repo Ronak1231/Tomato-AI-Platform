@@ -1,10 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import {
   apiRequest,
+  getApiBaseUrl,
   getStoredToken,
+  isWakeableNetworkError,
   registerUnauthorizedHandler,
   setStoredToken,
+  waitForGatewayWarmup,
 } from "../api/client";
+import type { WarmupProgress } from "../components/GatewayWarmup";
 
 export interface User {
   id: string;
@@ -17,6 +21,7 @@ export interface User {
 interface AuthContextValue {
   user: User | null;
   loading: boolean;
+  warmingUp: WarmupProgress | null;
   needsBootstrap: boolean;
   bootstrapEnabled: boolean;
   login: (email: string, password: string) => Promise<void>;
@@ -35,29 +40,59 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const [warmingUp, setWarmingUp] = useState<WarmupProgress | null>(null);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
   const [bootstrapEnabled, setBootstrapEnabled] = useState(false);
+
+  const loadStatusAndUser = useCallback(async () => {
+    const status = await apiRequest<{ needs_bootstrap: boolean; bootstrap_enabled?: boolean }>(
+      "/api/auth/status",
+    );
+    setNeedsBootstrap(status.needs_bootstrap);
+    setBootstrapEnabled(Boolean(status.bootstrap_enabled));
+    if (getStoredToken()) {
+      const me = await apiRequest<User>("/api/auth/me");
+      setUser(me);
+    } else {
+      setUser(null);
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const status = await apiRequest<{ needs_bootstrap: boolean; bootstrap_enabled?: boolean }>(
-        "/api/auth/status",
-      );
-      setNeedsBootstrap(status.needs_bootstrap);
-      setBootstrapEnabled(Boolean(status.bootstrap_enabled));
-      if (getStoredToken()) {
-        const me = await apiRequest<User>("/api/auth/me");
-        setUser(me);
-      } else {
-        setUser(null);
+      await loadStatusAndUser();
+      setWarmingUp(null);
+    } catch (err) {
+      if (isWakeableNetworkError(err)) {
+        setWarmingUp({
+          attempt: 1,
+          elapsedSeconds: 0,
+          gatewayUp: false,
+          postgresUp: false,
+          redisUp: false,
+          timedOut: false,
+        });
+        const awake = await waitForGatewayWarmup(getApiBaseUrl(), (p) => setWarmingUp(p));
+        if (awake) {
+          try {
+            await loadStatusAndUser();
+            setWarmingUp(null);
+            return;
+          } catch {
+            setWarmingUp(null);
+          }
+        } else {
+          // Keep timedOut state visible so user can click Retry Wakeup.
+          setUser(null);
+          return;
+        }
       }
-    } catch {
       setUser(null);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadStatusAndUser]);
 
   useEffect(() => {
     registerUnauthorizedHandler(() => {
@@ -107,6 +142,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       value={{
         user,
         loading,
+        warmingUp,
         needsBootstrap,
         bootstrapEnabled,
         login,

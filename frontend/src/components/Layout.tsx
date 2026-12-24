@@ -10,6 +10,7 @@ import {
   FileCode2,
   FlaskConical,
   GitBranch,
+  HelpCircle,
   Info,
   LayoutDashboard,
   LogOut,
@@ -22,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import { TabGuide } from "./TabGuide";
 
 const NAV_GROUPS = [
   {
@@ -60,6 +62,22 @@ export function Layout({ children }: { children: ReactNode }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
+  const [showGuide, setShowGuide] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("tap_show_tab_guide") !== "false";
+    } catch {
+      return true;
+    }
+  });
+
+  const toggleGuide = (next: boolean) => {
+    setShowGuide(next);
+    try {
+      localStorage.setItem("tap_show_tab_guide", next ? "true" : "false");
+    } catch {
+      // ignore
+    }
+  };
 
   const handleLogout = async () => {
     await logout();
@@ -68,6 +86,7 @@ export function Layout({ children }: { children: ReactNode }) {
 
   return (
     <div className="shell">
+      {open && <div className="sidebar-backdrop" onClick={() => setOpen(false)} aria-hidden="true" />}
       <aside className={`sidebar ${open ? "open" : ""}`}>
         <div className="sidebar-brand">
           <div className="brand-mark">T</div>
@@ -131,11 +150,19 @@ export function Layout({ children }: { children: ReactNode }) {
             >
               {open ? <X size={18} /> : <Menu size={18} />}
             </button>
-            <span style={{ fontWeight: 600, fontSize: 13, color: "var(--text-secondary)" }}>
+            <span className="hide-xs" style={{ fontWeight: 600, fontSize: 13, color: "var(--text-secondary)" }}>
               Enterprise AI Infrastructure Gateway
             </span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => toggleGuide(!showGuide)}
+              title="Toggle tab quick guide"
+            >
+              <HelpCircle size={14} /> <span className="hide-xs">{showGuide ? "Hide Guide" : "Tab Guide"}</span>
+            </button>
             <a
               href="/sample-app"
               target="_blank"
@@ -145,13 +172,16 @@ export function Layout({ children }: { children: ReactNode }) {
             >
               <ExternalLink size={13} /> Sample Client Site
             </a>
-            <span className="badge badge-success">Gateway Online</span>
-            <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
+            <span className="badge badge-success hide-xs">Gateway Online</span>
+            <span className="mono hide-xs" style={{ fontSize: 12, color: "var(--text-muted)" }}>
               {user?.email}
             </span>
           </div>
         </header>
-        <main className="page">{children}</main>
+        <main className="page">
+          {showGuide && <TabGuide onDismiss={() => toggleGuide(false)} />}
+          {children}
+        </main>
       </div>
     </div>
   );

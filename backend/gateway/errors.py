@@ -59,6 +59,17 @@ async def _validation_error(_: Request, error: Exception) -> JSONResponse:
     return JSONResponse(error_body(422, "invalid_request", message, param), 422)
 
 
+async def _unexpected_error(_: Request, error: Exception) -> JSONResponse:
+    structlog.get_logger("gateway.error").error(
+        "unhandled_exception", error_type=type(error).__name__
+    )
+    return JSONResponse(
+        error_body(500, "internal_error", "An internal server error occurred."),
+        500,
+    )
+
+
 def install_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
+    app.add_exception_handler(Exception, _unexpected_error)

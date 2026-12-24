@@ -2,9 +2,10 @@ import { useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { ApiClientError } from "../api/client";
+import { GatewayWarmup } from "../components/GatewayWarmup";
 
 export function LoginPage() {
-  const { user, needsBootstrap, bootstrapEnabled, login, bootstrap } = useAuth();
+  const { user, warmingUp, refresh, needsBootstrap, bootstrapEnabled, login, bootstrap } = useAuth();
   const navigate = useNavigate();
   const [email, setEmail] = useState("");
   const [name, setName] = useState("Platform Admin");
@@ -12,6 +13,10 @@ export function LoginPage() {
   const [bootstrapToken, setBootstrapToken] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  if (warmingUp) {
+    return <GatewayWarmup progress={warmingUp} onRetry={() => void refresh()} />;
+  }
 
   if (user) {
     return <Navigate to="/" replace />;

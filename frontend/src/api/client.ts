@@ -1,3 +1,5 @@
+import type { WarmupProgress } from "../components/GatewayWarmup";
+
 const TOKEN_KEY = "tap_session_token";
 
 export function getApiBaseUrl(): string {
@@ -41,6 +43,65 @@ let onUnauthorized: UnauthorizedListener | null = null;
 
 export function registerUnauthorizedHandler(handler: UnauthorizedListener | null): void {
   onUnauthorized = handler;
+}
+
+export function isWakeableNetworkError(err: unknown): boolean {
+  if (err instanceof ApiClientError) {
+    return err.status === 502 || err.status === 503 || err.status === 504;
+  }
+  return err instanceof TypeError || (err instanceof Error && /fetch|network|abort/i.test(err.message));
+}
+
+export async function waitForGatewayWarmup(
+  baseUrl: string,
+  onProgress: (progress: WarmupProgress) => void,
+  maxWaitMs = 75_000,
+): Promise<boolean> {
+  const cleanBase = baseUrl.replace(/\/+$/, "");
+  const started = Date.now();
+  let attempt = 0;
+
+  while (Date.now() - started < maxWaitMs) {
+    attempt += 1;
+    const elapsedSeconds = Math.round((Date.now() - started) / 1000);
+    let gatewayUp = false;
+    let postgresUp = false;
+    let redisUp = false;
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const resp = await fetch(`${cleanBase}/health/ready`, {
+        signal: controller.signal,
+        cache: "no-store",
+      }).finally(() => clearTimeout(timer));
+
+      // Any JSON reply from FastAPI means Render container is awake.
+      gatewayUp = true;
+      const body = await resp.json().catch(() => null);
+      const deps = body?.dependencies;
+      postgresUp = deps?.postgres === "ok";
+      redisUp = deps?.redis === "ok";
+      onProgress({ attempt, elapsedSeconds, gatewayUp, postgresUp, redisUp, timedOut: false });
+      if (resp.ok && postgresUp && redisUp) {
+        return true;
+      }
+    } catch {
+      onProgress({ attempt, elapsedSeconds, gatewayUp: false, postgresUp: false, redisUp: false, timedOut: false });
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+  }
+
+  onProgress({
+    attempt,
+    elapsedSeconds: Math.round((Date.now() - started) / 1000),
+    gatewayUp: false,
+    postgresUp: false,
+    redisUp: false,
+    timedOut: true,
+  });
+  return false;
 }
 
 export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {

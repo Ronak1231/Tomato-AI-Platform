@@ -12,8 +12,9 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { getApiBaseUrl } from "../api/client";
+import { getApiBaseUrl, isWakeableNetworkError, waitForGatewayWarmup } from "../api/client";
 import { useAuth } from "../context/AuthContext";
+import { GatewayWarmup, type WarmupProgress } from "../components/GatewayWarmup";
 import { ErrorBanner, StatusBadge } from "../components/UiPrimitives";
 
 interface GatewayCallRecord {
@@ -74,14 +75,32 @@ export function SampleSitePage() {
   const [prompt, setPrompt] = useState(SCENARIOS[0].prompt);
   const [stream, setStream] = useState(false);
   const [jsonMode, setJsonMode] = useState(false);
+  const [chaosFailGroq, setChaosFailGroq] = useState(false);
   const [sending, setSending] = useState(false);
+  const [warmup, setWarmup] = useState<WarmupProgress | null>(null);
   const [liveAnswer, setLiveAnswer] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<GatewayCallRecord[]>([]);
 
+  const executeGatewayPost = async (cleanUrl: string, cleanKey: string, payload: Record<string, unknown>) => {
+    const reqHeaders: Record<string, string> = {
+      Authorization: `Bearer ${cleanKey}`,
+      "Content-Type": "application/json",
+    };
+    if (chaosFailGroq) {
+      reqHeaders["X-Tomato-Chaos"] = "fail-provider=groq";
+    }
+    return fetch(`${cleanUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: reqHeaders,
+      body: JSON.stringify(payload),
+    });
+  };
+
   const handleSend = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    setWarmup(null);
 
     const cleanUrl = gatewayUrl.trim().replace(/\/+$/, "");
     const cleanKey = apiKey.trim();
@@ -103,6 +122,7 @@ export function SampleSitePage() {
     setLiveAnswer("");
     const startedAt = performance.now();
 
+    const effectiveStream = stream && !jsonMode;
     const payload: Record<string, unknown> = {
       model: model.trim() || "auto",
       messages: [
@@ -110,9 +130,9 @@ export function SampleSitePage() {
         { role: "user", content: cleanPrompt },
       ],
       max_tokens: 256,
-      stream,
+      stream: effectiveStream,
     };
-    if (stream) {
+    if (effectiveStream) {
       payload.stream_options = { include_usage: true };
     }
     if (jsonMode) {
@@ -120,14 +140,31 @@ export function SampleSitePage() {
     }
 
     try {
-      const response = await fetch(`${cleanUrl}/v1/chat/completions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${cleanKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(payload),
-      });
+      let response: Response;
+      try {
+        response = await executeGatewayPost(cleanUrl, cleanKey, payload);
+        if (response.status === 502 || response.status === 503 || response.status === 504) {
+          throw new TypeError(`Gateway sleeping (${response.status})`);
+        }
+      } catch (firstErr) {
+        if (!isWakeableNetworkError(firstErr)) {
+          throw firstErr;
+        }
+        setWarmup({
+          attempt: 1,
+          elapsedSeconds: 0,
+          gatewayUp: false,
+          postgresUp: false,
+          redisUp: false,
+          timedOut: false,
+        });
+        const awake = await waitForGatewayWarmup(cleanUrl, (p) => setWarmup(p));
+        if (!awake) {
+          throw new Error("Gateway took longer than 75s to wake up. Please retry.");
+        }
+        setWarmup(null);
+        response = await executeGatewayPost(cleanUrl, cleanKey, payload);
+      }
 
       const requestId = response.headers.get("X-Request-ID");
       const cacheHeader = response.headers.get("X-Tomato-Cache");
@@ -161,7 +198,7 @@ export function SampleSitePage() {
             promptTokens: null,
             completionTokens: null,
             totalTokens: null,
-            streamed: stream,
+            streamed: effectiveStream,
           },
           ...prev,
         ]);
@@ -176,7 +213,7 @@ export function SampleSitePage() {
       let completionTokens: number | null = null;
       let totalTokens: number | null = null;
 
-      if (stream && contentType.includes("text/event-stream") && response.body) {
+      if (effectiveStream && contentType.includes("text/event-stream") && response.body) {
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -235,7 +272,7 @@ export function SampleSitePage() {
           promptTokens,
           completionTokens,
           totalTokens,
-          streamed: stream,
+          streamed: effectiveStream,
         },
         ...prev,
       ]);
@@ -312,17 +349,14 @@ export function SampleSitePage() {
       </header>
 
       <main
+        className="page"
         style={{
           maxWidth: 1320,
-          margin: "0 auto",
-          padding: 24,
-          display: "flex",
-          flexDirection: "column",
           gap: 18,
         }}
       >
         <div className="alert alert-info">
-          <Sparkles size={16} />
+          <Sparkles size={16} style={{ flexShrink: 0, marginTop: 2 }} />
           <span>
             <strong>How to test end-to-end:</strong> Open{" "}
             <Link to="/teams" style={{ fontWeight: 600 }}>
@@ -341,6 +375,7 @@ export function SampleSitePage() {
           </span>
         </div>
 
+        {warmup && <GatewayWarmup progress={warmup} inline />}
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
 
         <div className="grid-2" style={{ alignItems: "start" }}>
@@ -432,6 +467,7 @@ export function SampleSitePage() {
                     onClick={() => {
                       setPrompt(s.prompt);
                       setJsonMode(s.jsonMode);
+                      if (s.jsonMode) setStream(false);
                     }}
                   >
                     {s.label}
@@ -457,7 +493,8 @@ export function SampleSitePage() {
               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                 <input
                   type="checkbox"
-                  checked={stream}
+                  checked={stream && !jsonMode}
+                  disabled={jsonMode}
                   onChange={(e) => setStream(e.target.checked)}
                 />
                 Stream response (SSE)
@@ -466,11 +503,28 @@ export function SampleSitePage() {
                 <input
                   type="checkbox"
                   checked={jsonMode}
-                  onChange={(e) => setJsonMode(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setJsonMode(checked);
+                    if (checked) setStream(false);
+                  }}
                 />
                 Enforce JSON response_format
               </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={chaosFailGroq}
+                  onChange={(e) => setChaosFailGroq(e.target.checked)}
+                />
+                Simulate Groq outage (chaos failover)
+              </label>
             </div>
+            {jsonMode && (
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                Tip: In JSON mode, SSE streaming is off so Schema Guardrails can validate and repair JSON, and your prompt should mention returning JSON.
+              </div>
+            )}
 
             <button type="submit" className="btn btn-primary" disabled={sending}>
               <Send size={15} /> {sending ? "Calling Tomato Gateway..." : "Send via Tomato Gateway"}

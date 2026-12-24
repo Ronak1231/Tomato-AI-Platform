@@ -197,6 +197,8 @@ describe("Tomato Control Plane Frontend", () => {
     expect(await screen.findByText(/Platform Overview/i)).toBeInTheDocument();
     expect(await screen.findByText("42")).toBeInTheDocument();
     expect(screen.getByText(/18\.5 ms/)).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: /Tab quick guide/i })).toBeInTheDocument();
+    expect(screen.getByText(/New User Quick Demo Walkthrough/i)).toBeInTheDocument();
     expect(getStoredToken()).toBe("jwt.test.token");
 
     fireEvent.click(screen.getByRole("link", { name: /Teams & Keys/i }));
@@ -336,5 +338,42 @@ describe("Tomato Control Plane Frontend", () => {
     expect(screen.getByText("req-sample-123")).toBeInTheDocument();
     expect(screen.getByText("MISS")).toBeInTheDocument();
     expect(screen.getByText("18 / 7 / 25")).toBeInTheDocument();
+  });
+
+  it("shows cold-start warmup screen when sleeping backend fails auth check and recovers on /health/ready", async () => {
+    let authCalls = 0;
+    let releaseReady!: (value: Response) => void;
+    const readyPending = new Promise<Response>((resolve) => {
+      releaseReady = resolve;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/auth/status")) {
+        authCalls += 1;
+        if (authCalls === 1) {
+          throw new TypeError("Failed to fetch");
+        }
+        return new Response(JSON.stringify({ needs_bootstrap: false, bootstrap_enabled: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/health/ready")) {
+        return readyPending;
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    render(<App />);
+    expect(await screen.findByText(/Waking Up Tomato Cloud Stack/i)).toBeInTheDocument();
+
+    releaseReady(
+      new Response(
+        JSON.stringify({ status: "ok", dependencies: { postgres: "ok", redis: "ok" } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    expect(await screen.findByText(/Sign in to Control Plane/i)).toBeInTheDocument();
   });
 });

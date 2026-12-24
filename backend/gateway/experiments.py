@@ -521,9 +521,15 @@ class SqlExperimentStore:
             )
             .limit(1)
         )
-        async with self.engine.connect() as conn:
-            row = (await conn.execute(q)).mappings().one_or_none()
-        return self._exp_from_row(row) if row else None
+        try:
+            async with self.engine.connect() as conn:
+                row = (await conn.execute(q)).mappings().one_or_none()
+            return self._exp_from_row(row) if row else None
+        except Exception as error:
+            structlog.get_logger("gateway.experiments").warning(
+                "experiment_lookup_skipped", error_type=type(error).__name__
+            )
+            return None
 
     async def list_experiments(self, team_id: uuid.UUID | None) -> list[AbExperiment]:
         q = sa.select(ab_experiments).order_by(ab_experiments.c.created_at.desc())
@@ -531,9 +537,15 @@ class SqlExperimentStore:
             q = q.where(
                 sa.or_(ab_experiments.c.team_id == team_id, ab_experiments.c.team_id.is_(None))
             )
-        async with self.engine.connect() as conn:
-            rows = (await conn.execute(q)).mappings().all()
-        return [self._exp_from_row(r) for r in rows]
+        try:
+            async with self.engine.connect() as conn:
+                rows = (await conn.execute(q)).mappings().all()
+            return [self._exp_from_row(r) for r in rows]
+        except Exception as error:
+            structlog.get_logger("gateway.experiments").warning(
+                "experiment_list_skipped", error_type=type(error).__name__
+            )
+            return []
 
     async def get_experiment(self, exp_id: uuid.UUID) -> AbExperiment | None:
         async with self.engine.connect() as conn:
@@ -695,9 +707,15 @@ class SqlExperimentStore:
             .order_by(sa.case((shadow_policies.c.team_id == team_id, 0), else_=1))
             .limit(1)
         )
-        async with self.engine.connect() as conn:
-            row = (await conn.execute(q)).mappings().one_or_none()
-        return self._shadow_from_row(row) if row else None
+        try:
+            async with self.engine.connect() as conn:
+                row = (await conn.execute(q)).mappings().one_or_none()
+            return self._shadow_from_row(row) if row else None
+        except Exception as error:
+            structlog.get_logger("gateway.shadow").warning(
+                "shadow_lookup_skipped", error_type=type(error).__name__
+            )
+            return None
 
     async def list_shadow_policies(self, team_id: uuid.UUID | None) -> list[ShadowPolicy]:
         q = sa.select(shadow_policies).order_by(shadow_policies.c.updated_at.desc())
@@ -705,9 +723,15 @@ class SqlExperimentStore:
             q = q.where(
                 sa.or_(shadow_policies.c.team_id == team_id, shadow_policies.c.team_id.is_(None))
             )
-        async with self.engine.connect() as conn:
-            rows = (await conn.execute(q)).mappings().all()
-        return [self._shadow_from_row(r) for r in rows]
+        try:
+            async with self.engine.connect() as conn:
+                rows = (await conn.execute(q)).mappings().all()
+            return [self._shadow_from_row(r) for r in rows]
+        except Exception as error:
+            structlog.get_logger("gateway.shadow").warning(
+                "shadow_list_skipped", error_type=type(error).__name__
+            )
+            return []
 
     async def upsert_shadow_policy(
         self,
@@ -793,8 +817,14 @@ class SqlExperimentStore:
         q = sa.select(shadow_results).order_by(shadow_results.c.created_at.desc()).limit(limit)
         if team_id is not None:
             q = q.where(shadow_results.c.team_id == team_id)
-        async with self.engine.connect() as conn:
-            rows = (await conn.execute(q)).mappings().all()
+        try:
+            async with self.engine.connect() as conn:
+                rows = (await conn.execute(q)).mappings().all()
+        except Exception as error:
+            structlog.get_logger("gateway.shadow").warning(
+                "shadow_report_skipped", error_type=type(error).__name__
+            )
+            return _build_shadow_report([])
         items = [
             ShadowComparison(
                 team_id=r["team_id"],
