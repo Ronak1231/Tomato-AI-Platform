@@ -359,7 +359,13 @@ describe("Tomato Control Plane Frontend", () => {
           headers: { "Content-Type": "application/json" },
         });
       }
-      if (url.endsWith("/health/ready")) {
+      if (url.includes("/health/live")) {
+        return new Response(JSON.stringify({ status: "ok" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/health/ready")) {
         return readyPending;
       }
       return new Response("{}", { status: 404 });

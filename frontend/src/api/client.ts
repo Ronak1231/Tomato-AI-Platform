@@ -69,28 +69,56 @@ export async function waitForGatewayWarmup(
     let redisUp = false;
 
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 8000);
-      const resp = await fetch(`${cleanBase}/health/ready`, {
-        signal: controller.signal,
-        cache: "no-store",
-      }).finally(() => clearTimeout(timer));
-
-      // Any JSON reply from FastAPI means Render container is awake.
-      gatewayUp = true;
-      const body = await resp.json().catch(() => null);
-      const deps = body?.dependencies;
-      postgresUp = deps?.postgres === "ok";
-      redisUp = deps?.redis === "ok";
-      onProgress({ attempt, elapsedSeconds, gatewayUp, postgresUp, redisUp, timedOut: false });
-      if (resp.ok && postgresUp && redisUp) {
-        return true;
+      // Simple GET (no custom headers / cache-control) avoids extra CORS OPTIONS preflights.
+      const liveCtrl = new AbortController();
+      const liveTimer = setTimeout(() => liveCtrl.abort(), 15_000);
+      const liveResp = await fetch(`${cleanBase}/health/live?t=${Date.now()}`, {
+        signal: liveCtrl.signal,
+      }).finally(() => clearTimeout(liveTimer));
+      if (liveResp.ok) {
+        gatewayUp = true;
+        onProgress({ attempt, elapsedSeconds, gatewayUp, postgresUp, redisUp, timedOut: false });
       }
     } catch {
       onProgress({ attempt, elapsedSeconds, gatewayUp: false, postgresUp: false, redisUp: false, timedOut: false });
     }
 
-    await new Promise((resolve) => setTimeout(resolve, 2500));
+    if (gatewayUp) {
+      try {
+        const readyCtrl = new AbortController();
+        const readyTimer = setTimeout(() => readyCtrl.abort(), 20_000);
+        const resp = await fetch(`${cleanBase}/health/ready?t=${Date.now()}`, {
+          signal: readyCtrl.signal,
+        }).finally(() => clearTimeout(readyTimer));
+
+        const body = await resp.json().catch(() => null);
+        const deps = body?.dependencies;
+        postgresUp = deps?.postgres === "ok";
+        redisUp = deps?.redis === "ok";
+        onProgress({
+          attempt,
+          elapsedSeconds: Math.round((Date.now() - started) / 1000),
+          gatewayUp,
+          postgresUp,
+          redisUp,
+          timedOut: false,
+        });
+        if (resp.ok && postgresUp && redisUp) {
+          return true;
+        }
+      } catch {
+        onProgress({
+          attempt,
+          elapsedSeconds: Math.round((Date.now() - started) / 1000),
+          gatewayUp,
+          postgresUp: false,
+          redisUp: false,
+          timedOut: false,
+        });
+      }
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 1500));
   }
 
   onProgress({

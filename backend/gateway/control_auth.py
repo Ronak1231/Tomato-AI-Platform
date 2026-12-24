@@ -517,8 +517,8 @@ async def _check_jti_revoked(request: Request, jti_raw: Any) -> bool:
     if redis is not None:
         try:
             async with asyncio.timeout(request.app.state.settings.dependency_timeout_seconds):
-                if await redis.get(f"tap:revoked:{jti}"):
-                    return True
+                val = await redis.get(f"tap:revoked:{jti}")
+            return bool(val)
         except Exception as error:
             structlog.get_logger("gateway.auth").debug(
                 "redis_revocation_check_skipped", error_type=type(error).__name__

@@ -25,10 +25,10 @@ def create_engine(settings: Settings) -> AsyncEngine:
     }
     return create_async_engine(
         settings.database_url(),
-        pool_pre_ping=True,
+        pool_pre_ping=False,
         pool_size=5,
         max_overflow=5,
-        pool_recycle=300,
+        pool_recycle=120,
         hide_parameters=True,  # keeps values such as key hashes out of errors
         connect_args=connect_args,
     )

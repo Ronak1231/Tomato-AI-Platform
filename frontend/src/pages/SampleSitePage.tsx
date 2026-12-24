@@ -143,7 +143,13 @@ export function SampleSitePage() {
       let response: Response;
       try {
         response = await executeGatewayPost(cleanUrl, cleanKey, payload);
-        if (response.status === 502 || response.status === 503 || response.status === 504) {
+        const ct = response.headers.get("content-type") || "";
+        // Only treat non-JSON 502/503/504 (Render edge proxy boot page) as a cold start;
+        // JSON 502/503 from FastAPI means an upstream LLM error that should be shown directly.
+        if (
+          (response.status === 502 || response.status === 503 || response.status === 504) &&
+          !ct.includes("application/json")
+        ) {
           throw new TypeError(`Gateway sleeping (${response.status})`);
         }
       } catch (firstErr) {

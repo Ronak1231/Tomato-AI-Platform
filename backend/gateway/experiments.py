@@ -480,6 +480,13 @@ def _build_shadow_report(rows: list[ShadowComparison]) -> dict[str, Any]:
 class SqlExperimentStore:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
+        self._skip_until: float = 0.0
+
+    def _mark_missing_tables(self, event_name: str, error: Exception) -> None:
+        self._skip_until = time.monotonic() + 60.0
+        structlog.get_logger("gateway.experiments").warning(
+            event_name, error_type=type(error).__name__
+        )
 
     @staticmethod
     def _exp_from_row(row: Any) -> AbExperiment:
@@ -511,6 +518,8 @@ class SqlExperimentStore:
         )
 
     async def active_experiment_for_team(self, team_id: uuid.UUID) -> AbExperiment | None:
+        if time.monotonic() < self._skip_until:
+            return None
         q = (
             sa.select(ab_experiments)
             .where(ab_experiments.c.is_active.is_(True))
@@ -526,9 +535,7 @@ class SqlExperimentStore:
                 row = (await conn.execute(q)).mappings().one_or_none()
             return self._exp_from_row(row) if row else None
         except Exception as error:
-            structlog.get_logger("gateway.experiments").warning(
-                "experiment_lookup_skipped", error_type=type(error).__name__
-            )
+            self._mark_missing_tables("experiment_lookup_skipped", error)
             return None
 
     async def list_experiments(self, team_id: uuid.UUID | None) -> list[AbExperiment]:
@@ -698,6 +705,8 @@ class SqlExperimentStore:
         }
 
     async def active_shadow_for_team(self, team_id: uuid.UUID) -> ShadowPolicy | None:
+        if time.monotonic() < self._skip_until:
+            return None
         q = (
             sa.select(shadow_policies)
             .where(shadow_policies.c.is_enabled.is_(True))
@@ -712,9 +721,7 @@ class SqlExperimentStore:
                 row = (await conn.execute(q)).mappings().one_or_none()
             return self._shadow_from_row(row) if row else None
         except Exception as error:
-            structlog.get_logger("gateway.shadow").warning(
-                "shadow_lookup_skipped", error_type=type(error).__name__
-            )
+            self._mark_missing_tables("shadow_lookup_skipped", error)
             return None
 
     async def list_shadow_policies(self, team_id: uuid.UUID | None) -> list[ShadowPolicy]:

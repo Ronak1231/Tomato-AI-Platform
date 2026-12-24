@@ -11,6 +11,7 @@ import hmac
 import json
 import re
 import uuid
+import weakref
 from decimal import Decimal
 from typing import Annotated, Any
 
@@ -165,11 +166,17 @@ REFUND_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+_SEEDED_ENGINES: weakref.WeakSet[AsyncEngine] = weakref.WeakSet()
+
+
 async def ensure_seed_orders(engine: AsyncEngine) -> None:
+    if engine in _SEEDED_ENGINES:
+        return
     async with engine.begin() as conn:
         count = int((await conn.scalar(sa.select(sa.func.count()).select_from(refund_orders))) or 0)
         if count == 0:
             await conn.execute(refund_orders.insert(), list(SEED_ORDERS))
+    _SEEDED_ENGINES.add(engine)
 
 
 def _evaluate_policy(order: Any) -> dict[str, Any]:
