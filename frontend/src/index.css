@@ -61,11 +61,17 @@ body,
 .sidebar {
   width: 248px;
   flex-shrink: 0;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100dvh;
   background: var(--sidebar);
   color: #e2e8f0;
   display: flex;
   flex-direction: column;
   border-right: 1px solid #1e293b;
+  overflow: hidden;
+  z-index: 30;
 }
 
 .sidebar-brand {

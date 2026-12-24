@@ -220,8 +220,8 @@ export function SampleSitePage() {
         const t0 = performance.now();
         const res = await postWithWakeup(cleanUrl, cleanKey, {
           model: model.trim() || "auto",
-          messages: [{ role: "user", content: "Reply with two words confirming Tomato Gateway is active." }],
-          max_tokens: 64,
+          messages: [{ role: "user", content: "Confirm Tomato Gateway is active in one short sentence." }],
+          max_tokens: 1024,
         });
         const lat = Math.round(performance.now() - t0);
         const rid = res.headers.get("X-Request-ID");
@@ -247,7 +247,7 @@ export function SampleSitePage() {
         const res = await postWithWakeup(cleanUrl, cleanKey, {
           model: model.trim() || "auto",
           messages: [{ role: "user", content: "Count from 1 to 3 separated by spaces." }],
-          max_tokens: 48,
+          max_tokens: 512,
           stream: true,
           stream_options: { include_usage: true },
         });
@@ -274,9 +274,9 @@ export function SampleSitePage() {
         const cachePayload = {
           model: model.trim() || "auto",
           messages: [
-            { role: "user", content: `State TomatoShop standard refund window in 5 words. [ref:${nonce}]` },
+            { role: "user", content: `State TomatoShop standard refund window in one short sentence. [ref:${nonce}]` },
           ],
-          max_tokens: 64,
+          max_tokens: 512,
         };
         const t0 = performance.now();
         const r1 = await postWithWakeup(cleanUrl, cleanKey, cachePayload);
@@ -304,10 +304,10 @@ export function SampleSitePage() {
             {
               role: "user",
               content:
-                "मेरा नाम राहुल शर्मा है। Order ORD-402, Aadhaar 1234 5678 9012, phone +91 98765 43210, email priya@example.com. Acknowledge order status safely in one sentence.",
+                "मेरा नाम राहुल शर्मा है। Order ORD-402, Aadhaar 1234 5678 9012, phone +91 98765 43210, email priya@example.com. Acknowledge order ORD-402 safely in one short sentence without repeating any phone or Aadhaar digits.",
             },
           ],
-          max_tokens: 96,
+          max_tokens: 1024,
         });
         const lat = Math.round(performance.now() - t0);
         const rid = res.headers.get("X-Request-ID");
@@ -339,10 +339,10 @@ export function SampleSitePage() {
             {
               role: "user",
               content:
-                'Return valid JSON with keys "order_id", "eligible", and "reason" for order ORD-1001 delivered cold.',
+                'Respond ONLY with a valid JSON object containing keys "order_id", "eligible", and "reason" for order ORD-1001 delivered cold.',
             },
           ],
-          max_tokens: 120,
+          max_tokens: 1024,
           response_format: { type: "json_object" },
         });
         const lat = Math.round(performance.now() - t0);
@@ -407,7 +407,7 @@ export function SampleSitePage() {
         ...(systemPrompt.trim() ? [{ role: "system", content: systemPrompt.trim() }] : []),
         { role: "user", content: cleanPrompt },
       ],
-      max_tokens: 256,
+      max_tokens: 512,
       stream: effectiveStream,
     };
     if (effectiveStream) {
