@@ -13,7 +13,7 @@ import re
 import uuid
 import weakref
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import httpx2
 import sqlalchemy as sa
@@ -111,6 +111,50 @@ SEED_ORDERS: tuple[dict[str, Any], ...] = (
         "item_name": "Stainless Milk Frother",
         "reason": "",
         "resolution_note": "Completed — delivered on time with no issue.",
+        "days_since_delivery": 2,
+    },
+    {
+        "order_id": "ORD-1007",
+        "customer_name": "Ananya Deshmukh",
+        "customer_email": "ananya@example.in",
+        "amount_inr": Decimal("1150.00"),
+        "status": "refund_requested",
+        "item_name": "Truffle Mushroom Pasta & Garlic Knots",
+        "reason": "Wrong non-vegan dish delivered despite allergy note.",
+        "resolution_note": "",
+        "days_since_delivery": 0,
+    },
+    {
+        "order_id": "ORD-1008",
+        "customer_name": "Siddharth Joshi",
+        "customer_email": "siddharth@example.in",
+        "amount_inr": Decimal("4250.00"),
+        "status": "refund_requested",
+        "item_name": "Precision Conical Burr Grinder",
+        "reason": "Motor stalled and burned smell appeared after 4 days.",
+        "resolution_note": "",
+        "days_since_delivery": 4,
+    },
+    {
+        "order_id": "ORD-1009",
+        "customer_name": "Neha Kapoor",
+        "customer_email": "neha@example.in",
+        "amount_inr": Decimal("920.00"),
+        "status": "refund_requested",
+        "item_name": "Single-Origin Roast Trio",
+        "reason": "Ordered extra pack by mistake, asking for refund after 21 days.",
+        "resolution_note": "",
+        "days_since_delivery": 21,
+    },
+    {
+        "order_id": "ORD-1010",
+        "customer_name": "Kabir Mehta",
+        "customer_email": "kabir@example.in",
+        "amount_inr": Decimal("1250.00"),
+        "status": "refunded",
+        "item_name": "Bamboo Matcha Whisk Set",
+        "reason": "Arrived with cracked ceramic bowl.",
+        "resolution_note": "Refunded INR 1250.00: Instant replacement unavailable.",
         "days_since_delivery": 2,
     },
 )
@@ -452,6 +496,18 @@ async def run_refund_agent(
 router = APIRouter(prefix="/admin/v1/refund-agent", tags=["refund-agent"])
 
 
+class CreateMockOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    order_id: str | None = Field(default=None, min_length=3, max_length=64)
+    customer_name: str = Field(min_length=1, max_length=200)
+    customer_email: str = Field(default="customer@example.in", min_length=3, max_length=254)
+    item_name: str = Field(min_length=1, max_length=200)
+    amount_inr: Decimal = Field(gt=0, le=Decimal("1000000"))
+    status: Literal["refund_requested", "delivered"] = "refund_requested"
+    reason: str = Field(default="", max_length=1000)
+    days_since_delivery: int = Field(default=0, ge=0, le=3650)
+
+
 @router.get("/orders")
 async def list_refund_orders(
     request: Request,
@@ -479,6 +535,66 @@ async def list_refund_orders(
         }
         for r in rows
     ]
+
+
+@router.post("/orders", status_code=201)
+async def create_mock_order(
+    body: CreateMockOrderRequest,
+    request: Request,
+    user: Annotated[UserRecord, Depends(require_user)],
+) -> dict[str, Any]:
+    order_id = (
+        body.order_id.strip().upper()
+        if body.order_id and body.order_id.strip()
+        else f"ORD-{uuid.uuid4().hex[:6].upper()}"
+    )
+    if not re.fullmatch(r"[A-Z0-9_-]{3,64}", order_id):
+        raise ApiError(400, "invalid_order_id", "Order ID must contain only A-Z, 0-9, - or _.")
+    engine: AsyncEngine = request.app.state.engine
+    await ensure_seed_orders(engine)
+    clean_reason = body.reason.strip()
+    if body.status == "refund_requested" and not clean_reason:
+        clean_reason = "Customer requested a refund for this order."
+    resolution_note = (
+        "Completed — delivered with no refund requested."
+        if body.status == "delivered" and not clean_reason
+        else ""
+    )
+    async with engine.begin() as conn:
+        existing = (
+            await conn.execute(
+                sa.select(refund_orders.c.order_id).where(refund_orders.c.order_id == order_id)
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            raise ApiError(409, "order_exists", f"Order {order_id} already exists.")
+        await conn.execute(
+            refund_orders.insert().values(
+                order_id=order_id,
+                customer_name=body.customer_name.strip(),
+                customer_email=body.customer_email.strip().lower(),
+                amount_inr=body.amount_inr.quantize(Decimal("0.01")),
+                status=body.status,
+                item_name=body.item_name.strip(),
+                reason=clean_reason,
+                resolution_note=resolution_note,
+                days_since_delivery=body.days_since_delivery,
+            )
+        )
+    await request.app.state.user_store.write_audit(
+        user, "refund_agent.create_order", "refund_order", order_id, {"status": body.status}
+    )
+    return {
+        "order_id": order_id,
+        "customer_name": body.customer_name.strip(),
+        "customer_email": body.customer_email.strip().lower(),
+        "amount_inr": str(body.amount_inr.quantize(Decimal("0.01"))),
+        "status": body.status,
+        "item_name": body.item_name.strip(),
+        "reason": clean_reason,
+        "resolution_note": resolution_note,
+        "days_since_delivery": body.days_since_delivery,
+    }
 
 
 @router.post("/resolve")

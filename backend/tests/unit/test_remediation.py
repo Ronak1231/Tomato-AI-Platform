@@ -525,3 +525,31 @@ def test_refund_agent_endpoint_blocks_other_team_api_key_and_non_admin_reset(
 
         r_reset = client.post("/admin/v1/refund-agent/reset", headers=h_b)
         assert r_reset.status_code == 403
+
+
+def test_refund_seed_orders_expanded_and_create_mock_order_validates(
+    user_store: MemoryUserStore,
+) -> None:
+    assert len(SEED_ORDERS) >= 10
+    orders_by_id = {o["order_id"]: o for o in SEED_ORDERS}
+    assert orders_by_id["ORD-1006"]["status"] == "delivered"
+    assert orders_by_id["ORD-1010"]["status"] == "refunded"
+
+    with gateway() as (client, _, _):
+        asyncio.run(
+            user_store.create_user("admin@team.io", "Admin", hash_password("Password123!"), "admin")
+        )
+        token = client.post(
+            "/api/auth/login", json={"email": "admin@team.io", "password": "Password123!"}
+        ).json()["access_token"]
+        bad = client.post(
+            "/admin/v1/refund-agent/orders",
+            json={
+                "order_id": "bad id!",
+                "customer_name": "Test",
+                "item_name": "Coffee",
+                "amount_inr": 200,
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert bad.status_code == 400

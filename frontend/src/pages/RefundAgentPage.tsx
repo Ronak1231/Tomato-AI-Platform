@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Play, RotateCcw } from "lucide-react";
+import { Play, Plus, RotateCcw, Sparkles } from "lucide-react";
 import { apiRequest } from "../api/client";
 import {
   ErrorBanner,
@@ -43,7 +43,58 @@ const DEFAULT_CUSTOMER_MESSAGES: Record<string, string> = {
     "I was charged twice on UPI during checkout for my Matcha Tasting Box. Please refund the duplicate ₹450 charge.",
   "ORD-1006":
     "Hi, just checking the delivery status and invoice details for my Stainless Milk Frother order.",
+  "ORD-1007":
+    "The Truffle Mushroom Pasta arrived with non-vegan cheese despite my allergy note. Please refund ₹1,150 immediately.",
+  "ORD-1008":
+    "My Precision Conical Burr Grinder motor stalled with a burning smell on day 4. Please escalate for a ₹4,250 refund or replacement.",
+  "ORD-1009":
+    "I ordered an extra Single-Origin Roast Trio 21 days ago and never opened it. Can I get a refund?",
+  "ORD-1010":
+    "Checking again on my Bamboo Matcha Whisk Set (ORD-1010) — can you verify if the refund already went through?",
 };
+
+const CUSTOMER_SIMULATION_PRESETS = [
+  {
+    label: "+ Auto-Refund Ticket (₹580)",
+    customerName: "Divya Nair",
+    customerEmail: "divya@example.in",
+    itemName: "Cold Coffee & Croissant Combo",
+    amountInr: "580",
+    daysSinceDelivery: "0",
+    status: "refund_requested" as const,
+    reason: "Spilled beverage packaging on arrival.",
+  },
+  {
+    label: "+ High-Value Escalation (₹6,499)",
+    customerName: "Arjun Kulkarni",
+    customerEmail: "arjun@example.in",
+    itemName: "Smart Brew Thermos Pro",
+    amountInr: "6499",
+    daysSinceDelivery: "2",
+    status: "refund_requested" as const,
+    reason: "Temperature sensor displays error E04 after 2 days.",
+  },
+  {
+    label: "+ Outside 14-Day Window (28d)",
+    customerName: "Sneha Gupta",
+    customerEmail: "sneha@example.in",
+    itemName: "Ceramic Travel Tumbler",
+    amountInr: "899",
+    daysSinceDelivery: "28",
+    status: "refund_requested" as const,
+    reason: "Bought wrong color 4 weeks ago.",
+  },
+  {
+    label: "+ Normal Completed Order",
+    customerName: "Ritik Bose",
+    customerEmail: "ritik@example.in",
+    itemName: "House Filter Coffee (250g)",
+    amountInr: "420",
+    daysSinceDelivery: "1",
+    status: "delivered" as const,
+    reason: "",
+  },
+];
 
 function defaultMessageForOrder(order: OrderRow): string {
   if (DEFAULT_CUSTOMER_MESSAGES[order.order_id]) {
@@ -66,6 +117,16 @@ export function RefundAgentPage() {
   const [result, setResult] = useState<ResolveResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
+  const [addingOrder, setAddingOrder] = useState(false);
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [newCustomerName, setNewCustomerName] = useState("Divya Nair");
+  const [newCustomerEmail, setNewCustomerEmail] = useState("divya@example.in");
+  const [newItemName, setNewItemName] = useState("Cold Coffee & Croissant Combo");
+  const [newAmountInr, setNewAmountInr] = useState("580");
+  const [newDays, setNewDays] = useState("0");
+  const [newStatus, setNewStatus] = useState<"refund_requested" | "delivered">("refund_requested");
+  const [newReason, setNewReason] = useState("Spilled beverage packaging on arrival.");
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const selectOrder = (nextId: string, list: OrderRow[] = orders) => {
@@ -130,13 +191,60 @@ export function RefundAgentPage() {
 
   const handleReset = async () => {
     setError(null);
+    setNotice(null);
     try {
       await apiRequest("/admin/v1/refund-agent/reset", { method: "POST" });
       setResult(null);
       await loadOrders(true);
+      setNotice("Seed orders reset to default sample dataset.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Reset failed.");
     }
+  };
+
+  const createCustomerOrder = async (payload: {
+    customer_name: string;
+    customer_email: string;
+    item_name: string;
+    amount_inr: number;
+    days_since_delivery: number;
+    status: "refund_requested" | "delivered";
+    reason: string;
+  }) => {
+    setError(null);
+    setNotice(null);
+    setAddingOrder(true);
+    try {
+      const created = await apiRequest<OrderRow>("/admin/v1/refund-agent/orders", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      await loadOrders();
+      if (created.status === "delivered" && !created.reason.trim()) {
+        setShowAllOrders(true);
+      }
+      setOrderId(created.order_id);
+      setMessage(defaultMessageForOrder(created));
+      setNotice(`Added sample customer order ${created.order_id} (${created.item_name}).`);
+      setShowAddForm(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add sample customer order.");
+    } finally {
+      setAddingOrder(false);
+    }
+  };
+
+  const handleAddCustomOrder = async (e: FormEvent) => {
+    e.preventDefault();
+    await createCustomerOrder({
+      customer_name: newCustomerName.trim(),
+      customer_email: newCustomerEmail.trim() || "customer@example.in",
+      item_name: newItemName.trim(),
+      amount_inr: Number(newAmountInr),
+      days_since_delivery: Number(newDays) || 0,
+      status: newStatus,
+      reason: newStatus === "refund_requested" ? newReason.trim() : newReason.trim(),
+    });
   };
 
   const refundOrders = orders.filter((o) => o.status !== "delivered" || o.reason.trim() !== "");
@@ -149,12 +257,162 @@ export function RefundAgentPage() {
         title="Reference Refund-Resolution Agent"
         subtitle="End-to-end demonstration: all LLM tool calls route exclusively through Tomato Gateway (/v1/chat/completions) with full tracing, budgets, and fallback."
         actions={
-          <button type="button" className="btn btn-secondary" onClick={() => void handleReset()}>
-            <RotateCcw size={14} /> Reset Seed Orders
-          </button>
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setShowAddForm((v) => !v)}
+            >
+              <Plus size={14} /> {showAddForm ? "Close Customer Builder" : "Simulate Customer Order"}
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={() => void handleReset()}>
+              <RotateCcw size={14} /> Reset Seed Orders
+            </button>
+          </>
         }
       />
       <ErrorBanner message={error} onDismiss={() => setError(null)} />
+      {notice && (
+        <div className="alert alert-success">
+          <span>{notice}</span>
+        </div>
+      )}
+
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div style={{ fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+            <Sparkles size={15} /> Quick Customer Order Simulator
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {CUSTOMER_SIMULATION_PRESETS.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={addingOrder}
+                onClick={() =>
+                  void createCustomerOrder({
+                    customer_name: preset.customerName,
+                    customer_email: preset.customerEmail,
+                    item_name: preset.itemName,
+                    amount_inr: Number(preset.amountInr),
+                    days_since_delivery: Number(preset.daysSinceDelivery),
+                    status: preset.status,
+                    reason: preset.reason,
+                  })
+                }
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {showAddForm && (
+          <form
+            onSubmit={handleAddCustomOrder}
+            style={{
+              marginTop: 8,
+              paddingTop: 12,
+              borderTop: "1px solid var(--border)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="sim-cust">Customer Name</label>
+                <input
+                  id="sim-cust"
+                  className="input"
+                  value={newCustomerName}
+                  onChange={(e) => setNewCustomerName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="sim-email">Customer Email</label>
+                <input
+                  id="sim-email"
+                  type="email"
+                  className="input"
+                  value={newCustomerEmail}
+                  onChange={(e) => setNewCustomerEmail(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="sim-item">Item Name</label>
+                <input
+                  id="sim-item"
+                  className="input"
+                  value={newItemName}
+                  onChange={(e) => setNewItemName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="sim-amt">Amount (INR)</label>
+                <input
+                  id="sim-amt"
+                  type="number"
+                  min={1}
+                  step="0.01"
+                  className="input mono"
+                  value={newAmountInr}
+                  onChange={(e) => setNewAmountInr(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="sim-days">Days Since Delivery</label>
+                <input
+                  id="sim-days"
+                  type="number"
+                  min={0}
+                  max={365}
+                  className="input mono"
+                  value={newDays}
+                  onChange={(e) => setNewDays(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="sim-status">Order Status</label>
+                <select
+                  id="sim-status"
+                  className="select"
+                  value={newStatus}
+                  onChange={(e) => {
+                    const next = e.target.value as "refund_requested" | "delivered";
+                    setNewStatus(next);
+                    if (next === "delivered") setNewReason("");
+                  }}
+                >
+                  <option value="refund_requested">refund_requested (Active ticket)</option>
+                  <option value="delivered">delivered (Normal completed order)</option>
+                </select>
+              </div>
+            </div>
+            <div className="field">
+              <label htmlFor="sim-reason">Ticket Issue / Reason (leave blank for completed order)</label>
+              <input
+                id="sim-reason"
+                className="input"
+                value={newReason}
+                onChange={(e) => setNewReason(e.target.value)}
+                placeholder="e.g. Damaged item or leave empty for completed delivery"
+              />
+            </div>
+            <div>
+              <button type="submit" className="btn btn-primary btn-sm" disabled={addingOrder}>
+                <Plus size={14} /> {addingOrder ? "Adding Order..." : "Create Customer Order & Select"}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
 
       <div className="grid-2">
         <form className="card" onSubmit={handleResolve} style={{ display: "flex", flexDirection: "column", gap: 12 }}>

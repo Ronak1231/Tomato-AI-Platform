@@ -85,8 +85,43 @@ describe("Tomato Control Plane Frontend", () => {
       },
     ];
     let expireNext = false;
+    const mockOrders = [
+      {
+        order_id: "ORD-1001",
+        customer_name: "Aarav Sharma",
+        customer_email: "aarav@example.in",
+        amount_inr: "649.00",
+        status: "refund_requested",
+        item_name: "Artisan Margherita Pizza",
+        reason: "Arrived cold",
+        resolution_note: "",
+        days_since_delivery: 0,
+      },
+      {
+        order_id: "ORD-1005",
+        customer_name: "Rohan Verma",
+        customer_email: "rohan@example.in",
+        amount_inr: "450.00",
+        status: "refund_requested",
+        item_name: "Matcha Tasting Box",
+        reason: "Charged twice on UPI",
+        resolution_note: "",
+        days_since_delivery: 0,
+      },
+      {
+        order_id: "ORD-1006",
+        customer_name: "Karan Malhotra",
+        customer_email: "karan@example.in",
+        amount_inr: "799.00",
+        status: "delivered",
+        item_name: "Stainless Milk Frother",
+        reason: "",
+        resolution_note: "Completed — delivered on time with no issue.",
+        days_since_delivery: 2,
+      },
+    ];
 
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.endsWith("/api/auth/status")) {
         return new Response(JSON.stringify({ needs_bootstrap: false }), {
@@ -179,44 +214,29 @@ describe("Tomato Control Plane Frontend", () => {
         );
       }
       if (url.endsWith("/admin/v1/refund-agent/orders")) {
-        return new Response(
-          JSON.stringify([
-            {
-              order_id: "ORD-1001",
-              customer_name: "Aarav Sharma",
-              customer_email: "aarav@example.in",
-              amount_inr: "649.00",
-              status: "refund_requested",
-              item_name: "Artisan Margherita Pizza",
-              reason: "Arrived cold",
-              resolution_note: "",
-              days_since_delivery: 0,
-            },
-            {
-              order_id: "ORD-1005",
-              customer_name: "Rohan Verma",
-              customer_email: "rohan@example.in",
-              amount_inr: "450.00",
-              status: "refund_requested",
-              item_name: "Matcha Tasting Box",
-              reason: "Charged twice on UPI",
-              resolution_note: "",
-              days_since_delivery: 0,
-            },
-            {
-              order_id: "ORD-1006",
-              customer_name: "Karan Malhotra",
-              customer_email: "karan@example.in",
-              amount_inr: "799.00",
-              status: "delivered",
-              item_name: "Stainless Milk Frother",
-              reason: "",
-              resolution_note: "Completed — delivered on time with no issue.",
-              days_since_delivery: 2,
-            },
-          ]),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
+        if ((init?.method || "GET").toUpperCase() === "POST") {
+          const parsed = JSON.parse(String(init?.body || "{}"));
+          const created = {
+            order_id: "ORD-9001",
+            customer_name: parsed.customer_name,
+            customer_email: parsed.customer_email,
+            amount_inr: String(parsed.amount_inr),
+            status: parsed.status,
+            item_name: parsed.item_name,
+            reason: parsed.reason || "",
+            resolution_note: "",
+            days_since_delivery: parsed.days_since_delivery || 0,
+          };
+          mockOrders.push(created);
+          return new Response(JSON.stringify(created), {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify(mockOrders), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
       }
       return new Response("{}", { status: 404 });
     });
@@ -260,6 +280,11 @@ describe("Tomato Control Plane Frontend", () => {
     fireEvent.change(screen.getByLabelText(/^Order$/i), { target: { value: "ORD-1005" } });
     expect((screen.getByLabelText(/Customer Message/i) as HTMLTextAreaElement).value).toMatch(
       /charged twice on UPI/i,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /\+ Auto-Refund Ticket/i }));
+    expect(await screen.findByText(/Added sample customer order ORD-9001/i)).toBeInTheDocument();
+    expect((screen.getByLabelText(/Customer Message/i) as HTMLTextAreaElement).value).toMatch(
+      /Spilled beverage packaging/i,
     );
 
     // Simulate expired session on next navigation
@@ -322,47 +347,7 @@ describe("Tomato Control Plane Frontend", () => {
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
-        if (url.endsWith("/admin/v1/refund-agent/orders")) {
-        return new Response(
-          JSON.stringify([
-            {
-              order_id: "ORD-1001",
-              customer_name: "Aarav Sharma",
-              customer_email: "aarav@example.in",
-              amount_inr: "649.00",
-              status: "refund_requested",
-              item_name: "Artisan Margherita Pizza",
-              reason: "Arrived cold",
-              resolution_note: "",
-              days_since_delivery: 0,
-            },
-            {
-              order_id: "ORD-1005",
-              customer_name: "Rohan Verma",
-              customer_email: "rohan@example.in",
-              amount_inr: "450.00",
-              status: "refund_requested",
-              item_name: "Matcha Tasting Box",
-              reason: "Charged twice on UPI",
-              resolution_note: "",
-              days_since_delivery: 0,
-            },
-            {
-              order_id: "ORD-1006",
-              customer_name: "Karan Malhotra",
-              customer_email: "karan@example.in",
-              amount_inr: "799.00",
-              status: "delivered",
-              item_name: "Stainless Milk Frother",
-              reason: "",
-              resolution_note: "Completed — delivered on time with no issue.",
-              days_since_delivery: 2,
-            },
-          ]),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      return new Response("{}", { status: 404 });
+        return new Response("{}", { status: 404 });
       });
 
       render(<App />);
@@ -406,46 +391,6 @@ describe("Tomato Control Plane Frontend", () => {
               "X-RateLimit-Limit": "60",
             },
           },
-        );
-      }
-      if (url.endsWith("/admin/v1/refund-agent/orders")) {
-        return new Response(
-          JSON.stringify([
-            {
-              order_id: "ORD-1001",
-              customer_name: "Aarav Sharma",
-              customer_email: "aarav@example.in",
-              amount_inr: "649.00",
-              status: "refund_requested",
-              item_name: "Artisan Margherita Pizza",
-              reason: "Arrived cold",
-              resolution_note: "",
-              days_since_delivery: 0,
-            },
-            {
-              order_id: "ORD-1005",
-              customer_name: "Rohan Verma",
-              customer_email: "rohan@example.in",
-              amount_inr: "450.00",
-              status: "refund_requested",
-              item_name: "Matcha Tasting Box",
-              reason: "Charged twice on UPI",
-              resolution_note: "",
-              days_since_delivery: 0,
-            },
-            {
-              order_id: "ORD-1006",
-              customer_name: "Karan Malhotra",
-              customer_email: "karan@example.in",
-              amount_inr: "799.00",
-              status: "delivered",
-              item_name: "Stainless Milk Frother",
-              reason: "",
-              resolution_note: "Completed — delivered on time with no issue.",
-              days_since_delivery: 2,
-            },
-          ]),
-          { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
       return new Response("{}", { status: 404 });
@@ -495,46 +440,6 @@ describe("Tomato Control Plane Frontend", () => {
       }
       if (url.includes("/health/ready")) {
         return readyPending;
-      }
-      if (url.endsWith("/admin/v1/refund-agent/orders")) {
-        return new Response(
-          JSON.stringify([
-            {
-              order_id: "ORD-1001",
-              customer_name: "Aarav Sharma",
-              customer_email: "aarav@example.in",
-              amount_inr: "649.00",
-              status: "refund_requested",
-              item_name: "Artisan Margherita Pizza",
-              reason: "Arrived cold",
-              resolution_note: "",
-              days_since_delivery: 0,
-            },
-            {
-              order_id: "ORD-1005",
-              customer_name: "Rohan Verma",
-              customer_email: "rohan@example.in",
-              amount_inr: "450.00",
-              status: "refund_requested",
-              item_name: "Matcha Tasting Box",
-              reason: "Charged twice on UPI",
-              resolution_note: "",
-              days_since_delivery: 0,
-            },
-            {
-              order_id: "ORD-1006",
-              customer_name: "Karan Malhotra",
-              customer_email: "karan@example.in",
-              amount_inr: "799.00",
-              status: "delivered",
-              item_name: "Stainless Milk Frother",
-              reason: "",
-              resolution_note: "Completed — delivered on time with no issue.",
-              days_since_delivery: 2,
-            },
-          ]),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
       }
       return new Response("{}", { status: 404 });
     });
