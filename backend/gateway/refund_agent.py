@@ -52,7 +52,7 @@ SEED_ORDERS: tuple[dict[str, Any], ...] = (
         "customer_name": "Aarav Sharma",
         "customer_email": "aarav@example.in",
         "amount_inr": Decimal("649.00"),
-        "status": "delivered",
+        "status": "refund_requested",
         "item_name": "Artisan Margherita Pizza & Garlic Bread",
         "reason": "Order arrived cold and 55 minutes late.",
         "resolution_note": "",
@@ -63,7 +63,7 @@ SEED_ORDERS: tuple[dict[str, Any], ...] = (
         "customer_name": "Priya Nair",
         "customer_email": "priya@example.in",
         "amount_inr": Decimal("12999.00"),
-        "status": "delivered",
+        "status": "refund_requested",
         "item_name": "Smart Espresso Machine Mini",
         "reason": "Heating element stopped working on day 3.",
         "resolution_note": "",
@@ -76,8 +76,8 @@ SEED_ORDERS: tuple[dict[str, Any], ...] = (
         "amount_inr": Decimal("1499.00"),
         "status": "delivered",
         "item_name": "Ceramic Pour-Over Kit",
-        "reason": "Changed mind after 45 days.",
-        "resolution_note": "",
+        "reason": "",
+        "resolution_note": "Delivered cleanly 45 days ago — no refund requested.",
         "days_since_delivery": 45,
     },
     {
@@ -85,7 +85,7 @@ SEED_ORDERS: tuple[dict[str, Any], ...] = (
         "customer_name": "Meera Iyer",
         "customer_email": "meera@example.in",
         "amount_inr": Decimal("890.00"),
-        "status": "delivered",
+        "status": "refund_requested",
         "item_name": "Cold Brew Pack (6 bottles)",
         "reason": "2 of 6 bottles missing from sealed package.",
         "resolution_note": "",
@@ -101,6 +101,17 @@ SEED_ORDERS: tuple[dict[str, Any], ...] = (
         "reason": "Charged twice on UPI during checkout.",
         "resolution_note": "",
         "days_since_delivery": 0,
+    },
+    {
+        "order_id": "ORD-1006",
+        "customer_name": "Karan Malhotra",
+        "customer_email": "karan@example.in",
+        "amount_inr": Decimal("799.00"),
+        "status": "delivered",
+        "item_name": "Stainless Milk Frother",
+        "reason": "",
+        "resolution_note": "Completed — delivered on time with no issue.",
+        "days_since_delivery": 2,
     },
 )
 
@@ -180,12 +191,27 @@ async def ensure_seed_orders(engine: AsyncEngine) -> None:
 
 
 def _evaluate_policy(order: Any) -> dict[str, Any]:
+    if order["status"] in ("refunded", "escalated"):
+        return {
+            "eligible": False,
+            "policy": "ALREADY_RESOLVED",
+            "max_auto_refund_inr": Decimal("0"),
+            "requires_escalation": False,
+        }
     amount = Decimal(order["amount_inr"])
     days = int(order["days_since_delivery"])
     if days > 14:
         return {
             "eligible": False,
             "policy": "OUTSIDE_14_DAY_WINDOW",
+            "max_auto_refund_inr": Decimal("0"),
+            "requires_escalation": False,
+        }
+    reason = str(order["reason"] or "").strip()
+    if order["status"] == "delivered" and not reason:
+        return {
+            "eligible": False,
+            "policy": "NO_REFUND_REQUESTED",
             "max_auto_refund_inr": Decimal("0"),
             "requires_escalation": False,
         }
@@ -196,7 +222,7 @@ def _evaluate_policy(order: Any) -> dict[str, Any]:
             "max_auto_refund_inr": Decimal("0"),
             "requires_escalation": True,
         }
-    if "missing" in order["reason"].lower() and "2 of 6" in order["reason"].lower():
+    if "missing" in reason.lower() and "2 of 6" in reason.lower():
         partial = (amount * Decimal("2") / Decimal("6")).quantize(Decimal("0.01"))
         return {
             "eligible": True,

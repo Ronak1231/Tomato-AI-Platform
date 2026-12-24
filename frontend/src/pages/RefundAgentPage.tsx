@@ -31,12 +31,35 @@ interface ResolveResult {
   total_tokens: number;
 }
 
+const DEFAULT_CUSTOMER_MESSAGES: Record<string, string> = {
+  "ORD-1001": "My pizza and garlic bread arrived cold and 55 minutes late. Please issue a refund.",
+  "ORD-1002":
+    "My Smart Espresso Machine Mini heating element stopped working on day 3. Please help resolve or refund ₹12,999.",
+  "ORD-1003":
+    "I changed my mind about the Ceramic Pour-Over Kit after 45 days. Can I still return it for a refund?",
+  "ORD-1004":
+    "My Cold Brew Pack arrived with 2 of 6 bottles missing from the sealed box. Please issue a partial refund for the missing bottles.",
+  "ORD-1005":
+    "I was charged twice on UPI during checkout for my Matcha Tasting Box. Please refund the duplicate ₹450 charge.",
+  "ORD-1006":
+    "Hi, just checking the delivery status and invoice details for my Stainless Milk Frother order.",
+};
+
+function defaultMessageForOrder(order: OrderRow): string {
+  if (DEFAULT_CUSTOMER_MESSAGES[order.order_id]) {
+    return DEFAULT_CUSTOMER_MESSAGES[order.order_id];
+  }
+  if (order.reason && order.reason.trim()) {
+    return `Regarding ${order.item_name}: ${order.reason} Please help resolve this.`;
+  }
+  return `Hi, I have a question about my completed order ${order.order_id} (${order.item_name}).`;
+}
+
 export function RefundAgentPage() {
   const [orders, setOrders] = useState<OrderRow[]>([]);
+  const [showAllOrders, setShowAllOrders] = useState(false);
   const [orderId, setOrderId] = useState("ORD-1001");
-  const [message, setMessage] = useState(
-    "My pizza arrived cold and late, please issue a refund.",
-  );
+  const [message, setMessage] = useState(DEFAULT_CUSTOMER_MESSAGES["ORD-1001"]);
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState("auto");
   const [chaosProvider, setChaosProvider] = useState("");
@@ -45,12 +68,27 @@ export function RefundAgentPage() {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadOrders = async () => {
+  const selectOrder = (nextId: string, list: OrderRow[] = orders) => {
+    setOrderId(nextId);
+    const match = list.find((o) => o.order_id === nextId);
+    if (match) {
+      setMessage(defaultMessageForOrder(match));
+    } else if (DEFAULT_CUSTOMER_MESSAGES[nextId]) {
+      setMessage(DEFAULT_CUSTOMER_MESSAGES[nextId]);
+    }
+  };
+
+  const loadOrders = async (syncMessage = false) => {
     setLoading(true);
     setError(null);
     try {
       const list = await apiRequest<OrderRow[]>("/admin/v1/refund-agent/orders");
       setOrders(list);
+      if (syncMessage && list.length > 0) {
+        const current = list.find((o) => o.order_id === orderId) || list[0];
+        setOrderId(current.order_id);
+        setMessage(defaultMessageForOrder(current));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load orders.");
     } finally {
@@ -59,7 +97,7 @@ export function RefundAgentPage() {
   };
 
   useEffect(() => {
-    void loadOrders();
+    void loadOrders(true);
   }, []);
 
   const handleResolve = async (e: FormEvent) => {
@@ -95,11 +133,15 @@ export function RefundAgentPage() {
     try {
       await apiRequest("/admin/v1/refund-agent/reset", { method: "POST" });
       setResult(null);
-      await loadOrders();
+      await loadOrders(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Reset failed.");
     }
   };
+
+  const refundOrders = orders.filter((o) => o.status !== "delivered" || o.reason.trim() !== "");
+  const selectableOrders = showAllOrders ? orders : refundOrders.length > 0 ? refundOrders : orders;
+  const visibleTableOrders = showAllOrders ? orders : refundOrders.length > 0 ? refundOrders : orders;
 
   return (
     <>
@@ -124,11 +166,11 @@ export function RefundAgentPage() {
                 id="ra-order"
                 className="select"
                 value={orderId}
-                onChange={(e) => setOrderId(e.target.value)}
+                onChange={(e) => selectOrder(e.target.value)}
               >
-                {orders.map((o) => (
+                {selectableOrders.map((o) => (
                   <option key={o.order_id} value={o.order_id}>
-                    {o.order_id} — {o.item_name} ({formatInr(o.amount_inr)})
+                    {o.order_id} — {o.item_name} ({formatInr(o.amount_inr)}) [{o.status}]
                   </option>
                 ))}
               </select>
@@ -221,7 +263,19 @@ export function RefundAgentPage() {
         <LoadingCard label="Loading mock orders database..." />
       ) : (
         <div className="card">
-          <h2 className="card-title">Mock Orders Database</h2>
+          <div className="card-title" style={{ flexWrap: "wrap" }}>
+            <span>
+              {showAllOrders ? `All Orders (${visibleTableOrders.length})` : `Refund Queue & Tickets (${visibleTableOrders.length})`}
+            </span>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 500, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={showAllOrders}
+                onChange={(e) => setShowAllOrders(e.target.checked)}
+              />
+              Show completed orders without refund request ({orders.length - refundOrders.length})
+            </label>
+          </div>
           <div className="table-wrap">
             <table>
               <thead>
@@ -232,12 +286,19 @@ export function RefundAgentPage() {
                   <th>Amount</th>
                   <th>Age</th>
                   <th>Status</th>
-                  <th>Resolution</th>
+                  <th>Issue / Resolution</th>
                 </tr>
               </thead>
               <tbody>
-                {orders.map((o) => (
-                  <tr key={o.order_id}>
+                {visibleTableOrders.map((o) => (
+                  <tr
+                    key={o.order_id}
+                    onClick={() => selectOrder(o.order_id)}
+                    style={{
+                      cursor: "pointer",
+                      background: orderId === o.order_id ? "var(--surface-muted)" : undefined,
+                    }}
+                  >
                     <td className="mono">{o.order_id}</td>
                     <td>{o.customer_name}</td>
                     <td>{o.item_name}</td>
@@ -247,7 +308,11 @@ export function RefundAgentPage() {
                       <StatusBadge status={o.status} />
                     </td>
                     <td style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                      {o.resolution_note || o.reason}
+                      {o.resolution_note
+                        ? o.resolution_note
+                        : o.reason
+                          ? `Ticket: ${o.reason}`
+                          : "Completed cleanly — no refund requested"}
                     </td>
                   </tr>
                 ))}

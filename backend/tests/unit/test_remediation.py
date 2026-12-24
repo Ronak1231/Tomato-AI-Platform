@@ -480,6 +480,20 @@ async def test_refund_tool_blocks_order_id_injection_partial_overcap_and_double_
     )
     assert "cannot be escalated" in re_escalate["error"]
 
+    # 4. Completed order with no refund requested (ORD-1006) is blocked from auto-refund.
+    no_req_policy = await execute_refund_tool(
+        engine, "check_refund_policy", {"order_id": "ORD-1006"}, allowed_order_id="ORD-1006"
+    )
+    assert no_req_policy["eligible"] is False
+    assert no_req_policy["policy"] == "NO_REFUND_REQUESTED"
+    blocked_refund = await execute_refund_tool(
+        engine,
+        "issue_refund",
+        {"order_id": "ORD-1006", "refund_amount_inr": 799.0, "note": "unrequested"},
+        allowed_order_id="ORD-1006",
+    )
+    assert "not eligible" in blocked_refund["error"]
+
 
 def test_refund_agent_endpoint_blocks_other_team_api_key_and_non_admin_reset(
     user_store: MemoryUserStore,
