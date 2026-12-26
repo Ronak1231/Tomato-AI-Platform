@@ -8,6 +8,9 @@
 # Local snapshots and archives
 m3-pre/
 phase5b-pre/
+sec-phase1-pre/
+sec-phase2-pre/
+sec-phase3-pre/
 *.orig
 *.zip
 

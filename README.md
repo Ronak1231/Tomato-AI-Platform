@@ -135,13 +135,74 @@ curl -X POST http://localhost:8000/v1/chat/completions \
 
 ---
 
+## Environment Configuration (`.env.example`)
+
+Copy [`.env.example`](.env.example) to `.env` for local runs (never commit `.env`):
+
+| Group | Variables | Purpose |
+|---|---|---|
+| **Database (Neon)** | `TAP_POSTGRES_HOST`, `TAP_POSTGRES_PORT`, `TAP_POSTGRES_USER`, `TAP_POSTGRES_PASSWORD`, `TAP_POSTGRES_DB`, `TAP_POSTGRES_TLS`, `TAP_ALLOW_REMOTE_MIGRATION` | Use Neon `-pooler` host for runtime (`statement_cache_size=0`) and direct host + `TAP_ALLOW_REMOTE_MIGRATION` in shell for Alembic (`0001`–`0010`). |
+| **Redis (Upstash)** | `TAP_REDIS_HOST`, `TAP_REDIS_PORT`, `TAP_REDIS_USERNAME`, `TAP_REDIS_PASSWORD`, `TAP_REDIS_TLS` | Remote hosts enforce TLS + hostname verification (`degraded_local` or `closed` rate-limit policy). |
+| **Auth & Security** | `TAP_API_KEY_PEPPER`, `TAP_ADMIN_JWT_SECRET`, `TAP_ADMIN_BOOTSTRAP_TOKEN`, `TAP_CORS_ORIGINS`, `TAP_TRUSTED_PROXY_CIDRS` | HMAC key pepper (`>=32` chars), JWT signing secret (`>=32` chars), bootstrap secret, and explicit CORS origin(s). |
+| **Providers & Routing** | `TAP_OPENAI_*`, `TAP_GROQ_*`, `TAP_GEMINI_*`, `TAP_ANTHROPIC_*`, `TAP_MISTRAL_*`, `TAP_DEFAULT_PROVIDER`, `TAP_ROUTING_POLICY`, `TAP_FALLBACK_MODELS`, `TAP_ROUTE_CATALOG` | Provider keys, model catalogs, routing policy (`cheapest`/`fastest`/`best`), and fallback JSON map. |
+| **Budgets, Cache, Guardrails** | `TAP_UNPRICED_MODEL_POLICY`, `TAP_CACHE_ENABLED`, `TAP_CACHE_SEMANTIC_ENABLED`, `TAP_CACHE_SIMILARITY_THRESHOLD`, `TAP_GUARDRAILS_ENABLED`, `TAP_GUARDRAILS_REDACT_PII` | Unknown pricing fallback/block, exact/semantic cache TTL/threshold, and PII/policy guardrails. |
+| **Competition Eval Hooks** | `TAP_EVAL_HOOKS_ENABLED`, `TAP_EVAL_HOOKS_ALLOW_PRODUCTION` | Enables unauthenticated `POST /api/eval/team` and `GET /api/eval/providers` on evaluation deployments. |
+| **Frontend (Vercel)** | `VITE_API_BASE_URL`, `VITE_DEMO_LOGIN_EMAIL`, `VITE_DEMO_LOGIN_PASSWORD` | Gateway URL + optional evaluator demo credential display on `/login`. |
+
+---
+
+## Test Logins & Evaluator Quick Verification
+
+- **Live Frontend Console (Vercel):** `https://tomato-ai-platform-chi.vercel.app`
+- **Live Gateway API (Render):** `https://tomato-ai-gateway-3eb4.onrender.com`
+- **Evaluator Admin Login:** When `VITE_DEMO_LOGIN_EMAIL` and `VITE_DEMO_LOGIN_PASSWORD` are configured in Vercel, `/login` renders an **Evaluator Demo Login** card with the email, password, and a one-click **Sign In with Demo Account** button. (For fresh local setups, initialize the first admin via `/login` using `TAP_ADMIN_BOOTSTRAP_TOKEN`.)
+- **End-to-End Sample Client App (`/sample-app`):** Open `https://tomato-ai-platform-chi.vercel.app/sample-app` (no login required), paste any `tap_...` team key created in **Teams & Keys**, and click **Run Quick 5-Test Suite** to verify `auto` chat, SSE streaming, exact cache `MISS -> HIT`, Hindi+English PII guardrails, and JSON schema mode against live headers (`X-Request-ID`, `X-Tomato-Cache`, `X-RateLimit-Remaining`).
+- **Automated Evaluation Contract Hooks:**
+  - `POST /api/eval/team` (`{"rpm", "budget_inr", "blocked_topics"}` -> `{"api_key"}`)
+  - `GET /api/eval/providers` (`{"providers": [...]}`)
+  - `POST /v1/chat/completions` (OpenAI-compatible, `stream: true`, `tools`, `"model": "auto"`, and `X-Tomato-Chaos: fail-provider=<name>`)
+
+---
+
+## Feature Status Matrix
+
+| Category | Requirement | Status | Key Location |
+|---|---|---|---|
+| **M1** | OpenAI-compatible gateway, SSE streaming, tool calls, `>=2` providers, team keys | **Implemented & Verified** | `backend/gateway/chat.py`, `providers.py`, `auth.py` |
+| **M2** | Per-route policy (`cheapest`/`fastest`/`best`), retries, fallback, circuit breaker, chaos header | **Implemented & Verified** | `backend/gateway/execution.py`, `resilience.py` |
+| **M3** | Token + INR budgets (`FOR UPDATE`), per-key/team RPM (`429` + `Retry-After`), accurate usage ledger | **Implemented & Verified** | `backend/gateway/usage.py`, `ratelimit.py` |
+| **M4** | Exact + `pgvector` semantic cache, team isolation, TTL, hit-rate metrics | **Implemented & Verified** | `backend/gateway/cache.py` |
+| **M5** | PII redaction (email/phone/Aadhaar/PAN), blocked topics, JSON schema validation + repair retry | **Implemented & Verified** | `backend/gateway/guardrails.py`, `chat.py` |
+| **M6** | Versioned prompts (`{{var}}`), eval datasets, model/version comparison runs, promote without deploy | **Implemented & Verified** | `backend/gateway/prompts.py`, `PromptsPage.tsx`, `EvaluationsPage.tsx` |
+| **M7** | Async `TraceProcessor`, per-request traces, p50/p95 latency, error rate, spend by team dashboard | **Implemented & Verified** | `backend/gateway/tracing.py`, `DashboardPage.tsx`, `TracingPage.tsx` |
+| **M8** | Refund-resolution agent with DB tools exclusively via `/v1/chat/completions` + trace visibility | **Implemented & Verified** | `backend/gateway/refund_agent.py`, `RefundAgentPage.tsx` |
+| **G1** | Full Admin UI (teams, keys, budgets, policies, traces, guardrails, prompts, evals, `/sample-app`) | **Implemented & Verified** | `frontend/src/App.tsx`, `frontend/src/pages/*` |
+| **G2** | 50 concurrent streams load test (`19.12 ms` p95 overhead, metrics above) | **Implemented & Verified** | `scripts/load_test_streams.py` |
+| **G3** | Async candidate shadow traffic + similarity/latency comparison report | **Implemented & Verified** | `backend/gateway/experiments.py`, `ExperimentsPage.tsx` |
+| **Bonus 1** | MCP server (`top_spending_team` — *"Which team spent the most yesterday?"*) over HTTP & stdio | **Implemented & Verified** | `backend/gateway/mcp_server.py` |
+| **Bonus 2** | Live A/B routing experiments on `model="auto"` with p95/error/cost metrics & promotion | **Implemented & Verified** | `backend/gateway/experiments.py`, `ExperimentsPage.tsx` |
+| **Bonus 3** | Hindi & Hinglish PII detection/redaction (Devanagari names, addresses, phones, digits) | **Implemented & Verified** | `backend/gateway/guardrails.py` |
+| **Sec** | Phase 1 & 2 security hardening (JWT `jti` revocation on `/mcp` + PG fallback, active-key eval gate, trusted proxy CIDRs, team RPM + key caps, redacted eval/tool-call/cache/log PII, `0010` refund ownership & balance cap) | **Implemented & Verified** | `0010_refund_orders_security.py`, `test_security_phase1.py`, `test_security_phase2.py` |
+
+---
+
+## AI Usage Log
+
+AI coding assistants (Antigravity / Gemini) were used strictly under engineering review and automated verification throughout development:
+- **M0–M9 Architecture & Implementation:** Scaffolded FastAPI gateway adapters, SQLAlchemy Core schema/Alembic migrations (`0001`–`0010`), Lua Redis sliding-window rate limiter, `pgvector` cache lookup with antonym/identifier guards, React + TypeScript control console, and the reference refund-resolution agent.
+- **Independent Audits & Security Remediation (Phases 1–2):** Identified and remediated P1 vulnerabilities (`SEC-01`–`SEC-06`: MCP JWT revocation enforcement, PostgreSQL revocation fallback, active-key gating on evaluations, trusted proxy CIDR extraction, team-scoped RPM & key caps, comprehensive PII scrubbing across evals/tool arguments/cache/logs, and team ownership + cumulative balance locking in `refund_orders`).
+- **Verification Discipline:** All generated backend code was validated via `scripts/check.ps1` (`ruff check`, `ruff format`, `mypy`, `pytest` unit + isolated Docker `pgvector`/Redis integration suites) and all frontend code via `npm run lint`, `vitest`, and `vite build`. No secrets or `.env` files were committed.
+
+---
+
 ## Documentation
 
-- [Final Project Audit](docs/FINAL_PROJECT_AUDIT.md)
-- [Final Security Review](docs/FINAL_SECURITY_REVIEW.md)
-- [Architecture](docs/architecture.md)
+- [Architecture, Data Model & Trade-offs](ARCHITECTURE.md)
+- [Final Production Readiness Audit](docs/FINAL_PRODUCTION_READINESS_AUDIT.md)
+- [Final Security Remediation Plan](docs/FINAL_SECURITY_REMEDIATION_PLAN.md)
+- [Final Deployment Checklist](docs/FINAL_DEPLOYMENT_CHECKLIST.md)
 - [API Contract & Reference](docs/api-contract.md)
 - [Development Setup](docs/development-setup.md)
 - [Testing](docs/testing.md)
 - [Deployment (Neon, Render, Vercel, Redis)](docs/deployment.md)
-- [Progress Log](docs/PROGRESS.md)
+- [Live Demonstration Guide](docs/INDIA_AI_OPEN_ROUND2_DEMO_GUIDE.md)

@@ -14,7 +14,7 @@
 1. Create separate **development** and **production** Neon projects in the same region as Render and Redis.
 2. Enable `pgvector` (handled automatically by migration `0001_enable_pgvector.py`).
 3. Create an application runtime role (read/write DML on tables, no DDL) and keep the owner role for migrations.
-4. Apply Alembic migrations (`0001` through `0008`) against the **direct** (non-`-pooler`) Neon host from a clean PowerShell session:
+4. Apply Alembic migrations (`0001` through `0010`) against the **direct** (non-`-pooler`) Neon host from a clean PowerShell session:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
@@ -56,6 +56,7 @@ Remote hosts automatically enforce TLS with certificate & hostname verification.
    - `TAP_ADMIN_BOOTSTRAP_TOKEN` (≥ 16 random chars, or set `TAP_ADMIN_BOOTSTRAP_EMAIL` + `TAP_ADMIN_BOOTSTRAP_PASSWORD`)
    - `TAP_CORS_ORIGINS=https://<your-app>.vercel.app`
    - Provider API keys and model lists (`TAP_OPENAI_*`, `TAP_GROQ_*`, `TAP_ANTHROPIC_*`, `TAP_GEMINI_*`, `TAP_MISTRAL_*`)
+   - For competition / automated grading deployments: `TAP_EVAL_HOOKS_ENABLED=true` and `TAP_EVAL_HOOKS_ALLOW_PRODUCTION=true` (mounts `POST /api/eval/team` and `GET /api/eval/providers`)
 
 ### Configuring Gemini Backup Provider (Groq -> Gemini Failover)
 To configure Google Gemini as a backup when Groq fails or returns 429/5xx:
