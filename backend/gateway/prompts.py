@@ -13,10 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from gateway.config import Settings
 from gateway.control_auth import UserRecord, UserStore, require_user, resolve_team_scope, users
 from gateway.db import KeyRecord, api_keys, metadata, teams
 from gateway.errors import ApiError
 from gateway.execution import ResilientExecutor
+from gateway.guardrails import redact_messages, redact_pii, redact_value
 from gateway.providers import ProviderRegistry
 from gateway.ratelimit import RateLimiter
 from gateway.usage import (
@@ -569,7 +571,12 @@ async def create_dataset(
     else:
         team_id = body.team_id
     did = uuid.uuid4()
-    items = [item.model_dump() for item in body.items]
+    settings: Settings = request.app.state.settings
+    raw_items = [item.model_dump() for item in body.items]
+    if settings.guardrails_enabled and settings.guardrails_redact_pii:
+        items, _ = redact_value(raw_items)
+    else:
+        items = raw_items
     async with _engine(request).begin() as conn:
         await conn.execute(
             eval_datasets.insert().values(
@@ -698,19 +705,22 @@ async def run_evaluation(
                 (
                     await conn.execute(
                         sa.select(api_keys)
-                        .where(api_keys.c.team_id == eval_team_id)
-                        .order_by(api_keys.c.is_active.desc(), api_keys.c.created_at.desc())
+                        .where(
+                            api_keys.c.team_id == eval_team_id,
+                            api_keys.c.is_active.is_(True),
+                        )
+                        .order_by(api_keys.c.created_at.desc())
                         .limit(1)
                     )
                 )
                 .mappings()
                 .one_or_none()
             )
-            if key_row is None:
+            if key_row is None or not bool(key_row["is_active"]):
                 raise ApiError(
-                    400,
-                    "team_key_required",
-                    "Team must have at least one API key to track evaluation usage.",
+                    403,
+                    "active_team_key_required",
+                    "Team must have an active API key to run evaluations.",
                 )
             team_key_record = KeyRecord(
                 key_id=key_row["id"],
@@ -806,6 +816,13 @@ async def run_evaluation(
                         render_template(pver["template"], vars_map) if pver else str(item["input"])
                     )
                     messages.append({"role": "user", "content": user_content})
+                    should_redact = settings.guardrails_enabled and settings.guardrails_redact_pii
+                    if team_key_record is not None:
+                        should_redact = should_redact and bool(
+                            team_key_record.guardrail_config.get("redact_pii", True)
+                        )
+                    if should_redact:
+                        messages, _ = redact_messages(messages)
 
                     started = time.perf_counter()
                     output_text: str | None = None
@@ -867,6 +884,8 @@ async def run_evaluation(
                         output_text = (
                             completion.choices[0].message.content if completion.choices else None
                         )
+                        if output_text and should_redact:
+                            output_text, _ = redact_pii(output_text)
                         tok = read_usage(completion)
                         if tok is not None:
                             tokens = tok.total
@@ -881,8 +900,20 @@ async def run_evaluation(
                             )
                             if price is not None:
                                 cost = price.cost(tok.input, tok.output)
-                        passed, score = score_output(output_text, item.get("expected"))
+                        raw_expected = item.get("expected")
+                        safe_expected = (
+                            redact_pii(str(raw_expected))[0]
+                            if raw_expected is not None and should_redact
+                            else raw_expected
+                        )
+                        passed, score = score_output(output_text, safe_expected)
                     except ApiError as api_err:
+                        raw_expected = item.get("expected")
+                        safe_expected = (
+                            redact_pii(str(raw_expected))[0]
+                            if raw_expected is not None and should_redact
+                            else raw_expected
+                        )
                         passed, score = False, 0.0
                         err_msg = api_err.code
                         if recorder is not None:
@@ -891,6 +922,12 @@ async def run_evaluation(
                             run_failed_error = api_err.message
                             raise
                     except Exception as error:
+                        raw_expected = item.get("expected")
+                        safe_expected = (
+                            redact_pii(str(raw_expected))[0]
+                            if raw_expected is not None and should_redact
+                            else raw_expected
+                        )
                         passed, score = False, 0.0
                         err_msg = type(error).__name__
                         if recorder is not None:
@@ -913,7 +950,7 @@ async def run_evaluation(
                             "model": model_name,
                             "prompt_version": ver_num,
                             "output_text": output_text,
-                            "expected_text": item.get("expected"),
+                            "expected_text": safe_expected,
                             "passed": passed,
                             "score": score,
                             "latency_ms": latency_ms,

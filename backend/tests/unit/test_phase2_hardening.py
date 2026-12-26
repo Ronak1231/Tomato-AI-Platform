@@ -112,7 +112,7 @@ def test_embeddings_enforce_rate_limit_budget_and_record_usage(ledger: MemoryLed
 def test_login_bruteforce_protection_and_logout_token_revocation(
     user_store: MemoryUserStore,
 ) -> None:
-    with gateway() as (client, _, _):
+    with gateway(trusted_proxies="testclient") as (client, _, _):
         client.app.state.rate_limiter = MemoryRateLimiter()
         asyncio.run(
             user_store.create_user(

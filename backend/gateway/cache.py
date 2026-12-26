@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.types import UserDefinedType
 
 from gateway.db import metadata
+from gateway.guardrails import redact_pii, redact_value
 
 
 class _Vector(UserDefinedType):  # type: ignore[type-arg]
@@ -344,7 +345,9 @@ class HybridSemanticCache:
         *,
         context_hash: str = "",
     ) -> None:
-        encoded = json.dumps(response, separators=(",", ":"))
+        clean_prompt, _ = redact_pii(prompt_text)
+        clean_response, _ = redact_value(response)
+        encoded = json.dumps(clean_response, separators=(",", ":"))
         try:
             async with asyncio.timeout(self.timeout_seconds):
                 await self.redis.set(self._redis_key(team_id, cache_key), encoded, ex=ttl_seconds)
@@ -354,7 +357,7 @@ class HybridSemanticCache:
             )
 
         expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
-        vec_literal = "[" + ",".join(str(v) for v in compute_embedding(prompt_text)) + "]"
+        vec_literal = "[" + ",".join(str(v) for v in compute_embedding(clean_prompt)) + "]"
         try:
             async with asyncio.timeout(self.timeout_seconds):
                 async with self.engine.begin() as connection:
@@ -378,7 +381,7 @@ class HybridSemanticCache:
                             "model": model,
                             "cache_key": cache_key,
                             "request_hash": context_hash or cache_key,
-                            "prompt_text": prompt_text,
+                            "prompt_text": clean_prompt,
                             "embedding": vec_literal,
                             "response_json": encoded,
                             "ttl_seconds": ttl_seconds,
@@ -509,14 +512,16 @@ class MemorySemanticCache:
         *,
         context_hash: str = "",
     ) -> None:
+        clean_prompt, _ = redact_pii(prompt_text)
+        clean_response, _ = redact_value(response)
         self.entries[(team_id, cache_key)] = _MemoryEntry(
             team_id=team_id,
             model=model,
             cache_key=cache_key,
             context_hash=context_hash or cache_key,
-            prompt_text=prompt_text,
-            embedding=compute_embedding(prompt_text),
-            response=dict(response),
+            prompt_text=clean_prompt,
+            embedding=compute_embedding(clean_prompt),
+            response=dict(clean_response),
             expires_at=datetime.now(UTC) + timedelta(seconds=ttl_seconds),
         )
 

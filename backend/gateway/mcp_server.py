@@ -21,10 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from gateway import __version__
 from gateway.auth import authenticate
 from gateway.config import Settings, get_settings
-from gateway.control_auth import UserRecord, UserStore, decode_token
-from gateway.db import teams
+from gateway.control_auth import UserRecord, UserStore, _client_ip, decode_token
+from gateway.db import KeyRecord, teams
 from gateway.dependencies import create_engine
 from gateway.errors import ApiError
+from gateway.ratelimit import enforce_named_rate_limit
 from gateway.usage import usage_attempts, usage_requests
 
 router = APIRouter(tags=["mcp"])
@@ -455,7 +456,7 @@ async def handle_mcp_payload(
     }
 
 
-async def _authenticate_mcp(request: Request) -> McpPrincipal:
+async def _authenticate_mcp(request: Request) -> tuple[McpPrincipal, KeyRecord | None]:
     header = request.headers.get("Authorization", "")
     scheme, _, token = header.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
@@ -464,26 +465,46 @@ async def _authenticate_mcp(request: Request) -> McpPrincipal:
     settings: Settings = request.app.state.settings
     if raw.startswith("tap_"):
         key = await authenticate(request)
-        return McpPrincipal(role="team_user", team_id=key.team_id, actor=f"key:{key.team_slug}")
+        return (
+            McpPrincipal(role="team_user", team_id=key.team_id, actor=f"key:{key.team_slug}"),
+            key,
+        )
 
     payload = decode_token(settings, raw)
-    jti_raw = payload.get("jti")
-    if jti_raw:
-        from gateway.control_auth import _check_jti_revoked
+    from gateway.control_auth import _check_jti_revoked
 
-        await _check_jti_revoked(request, str(jti_raw))
+    if await _check_jti_revoked(request, payload.get("jti")):
+        raise ApiError(401, "token_revoked", "Session token has been revoked.")
     user_store: UserStore = request.app.state.user_store
     user_id = uuid.UUID(str(payload["sub"]))
     user: UserRecord | None = await user_store.find_by_id(user_id)
     if user is None or not user.is_active:
         raise ApiError(401, "invalid_token", "User account is inactive or missing.")
-    return McpPrincipal(role=user.role, team_id=user.team_id, actor=user.email)
+    return McpPrincipal(role=user.role, team_id=user.team_id, actor=user.email), None
 
 
 @router.post("/mcp")
 async def mcp_http_endpoint(request: Request) -> Response:
     """HTTP JSON-RPC 2.0 MCP endpoint for querying live Tomato platform spend & usage."""
-    principal = await _authenticate_mcp(request)
+    settings: Settings = request.app.state.settings
+    await enforce_named_rate_limit(
+        request,
+        f"mcp_ip:{_client_ip(request)}",
+        settings.mcp_ip_rpm,
+        fail_policy="degraded_local",
+    )
+    principal, key_record = await _authenticate_mcp(request)
+    mcp_limit = settings.mcp_rpm
+    if key_record is not None and key_record.rpm is not None:
+        mcp_limit = min(mcp_limit, key_record.rpm)
+    bucket = (
+        f"mcp:team:{principal.team_id}"
+        if principal.team_id is not None
+        else f"mcp:actor:{principal.actor}"
+    )
+    rl_headers = await enforce_named_rate_limit(
+        request, bucket, mcp_limit, fail_policy="degraded_local"
+    )
     try:
         payload = await request.json()
     except Exception:
@@ -493,6 +514,7 @@ async def mcp_http_endpoint(request: Request) -> Response:
             ),
             status_code=400,
             media_type="application/json",
+            headers=rl_headers,
         )
     if not isinstance(payload, dict):
         return Response(
@@ -505,12 +527,18 @@ async def mcp_http_endpoint(request: Request) -> Response:
             ),
             status_code=400,
             media_type="application/json",
+            headers=rl_headers,
         )
     store: McpAnalyticsStore = request.app.state.mcp_store
     reply = await handle_mcp_payload(payload, store, principal)
     if reply is None:
-        return Response(status_code=202)
-    return Response(content=json.dumps(reply), status_code=200, media_type="application/json")
+        return Response(status_code=202, headers=rl_headers)
+    return Response(
+        content=json.dumps(reply),
+        status_code=200,
+        media_type="application/json",
+        headers=rl_headers,
+    )
 
 
 async def run_stdio_server(

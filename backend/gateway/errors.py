@@ -6,6 +6,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from gateway.guardrails import redact_pii
+
 
 class ApiError(Exception):
     def __init__(
@@ -56,7 +58,8 @@ async def _validation_error(_: Request, error: Exception) -> JSONResponse:
     first = error.errors()[0]
     # The location and reason only: the rejected input may hold prompts.
     param = ".".join(str(part) for part in first["loc"] if part != "body") or None
-    message = f"Invalid request: {param or 'body'}: {first['msg']}"
+    safe_msg, _types = redact_pii(str(first["msg"]))
+    message = f"Invalid request: {param or 'body'}: {safe_msg}"
     return JSONResponse(error_body(422, "invalid_request", message, param), 422)
 
 

@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from gateway.control_auth import UserRecord, require_user, resolve_team_scope
 from gateway.db import teams
 from gateway.errors import ApiError
-from gateway.guardrails import guardrail_events
+from gateway.guardrails import guardrail_events, redact_value
 from gateway.usage import (
     RequestRecord,
     UsageLedger,
@@ -63,8 +63,11 @@ class TraceProcessor:
     def enqueue(self, event: dict[str, Any]) -> bool:
         if self._task is None:
             self.start()
+        sanitized = dict(event)
+        if isinstance(sanitized.get("trace"), dict):
+            sanitized["trace"], _ = redact_value(sanitized["trace"])
         try:
-            self._queue.put_nowait(event)
+            self._queue.put_nowait(sanitized)
             return True
         except asyncio.QueueFull:
             self.dropped_count += 1

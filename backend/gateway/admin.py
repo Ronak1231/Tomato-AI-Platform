@@ -29,6 +29,7 @@ from gateway.db import api_keys, metadata, teams
 from gateway.errors import ApiError
 from gateway.guardrails import guardrail_events
 from gateway.providers import ProviderRegistry, apply_provider_overrides
+from gateway.ratelimit import enforce_named_rate_limit
 from gateway.routing import RoutingPolicy
 from gateway.usage import budget_events, budget_month, usage_attempts
 
@@ -432,13 +433,49 @@ async def create_team_key(
     user: Annotated[UserRecord, Depends(require_user)],
 ) -> dict[str, Any]:
     resolve_team_scope(user, team_id)
-    pepper = require_pepper(request.app.state.settings)
+    settings = request.app.state.settings
+    await enforce_named_rate_limit(
+        request,
+        f"key_create:{team_id}",
+        settings.max_active_keys_per_team,
+        fail_policy="degraded_local",
+    )
+    pepper = require_pepper(settings)
     key, prefix = generate_key()
     key_id = uuid.uuid4()
     async with _engine(request).begin() as conn:
-        exists = await conn.scalar(sa.select(teams.c.id).where(teams.c.id == team_id))
-        if exists is None:
+        team_row = (
+            (
+                await conn.execute(
+                    sa.select(teams.c.id, teams.c.is_active)
+                    .where(teams.c.id == team_id)
+                    .with_for_update()
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if team_row is None:
             raise ApiError(404, "team_not_found", "Team not found.")
+        if not bool(team_row["is_active"]):
+            raise ApiError(403, "team_inactive", "Cannot issue API keys for an inactive team.")
+        active_keys = int(
+            (
+                await conn.scalar(
+                    sa.select(sa.func.count())
+                    .select_from(api_keys)
+                    .where(api_keys.c.team_id == team_id, api_keys.c.is_active.is_(True))
+                )
+            )
+            or 0
+        )
+        if active_keys >= settings.max_active_keys_per_team:
+            limit_n = settings.max_active_keys_per_team
+            raise ApiError(
+                429,
+                "api_key_limit_reached",
+                f"Team already has the maximum of {limit_n} active API keys.",
+            )
         await conn.execute(
             api_keys.insert().values(
                 id=key_id,

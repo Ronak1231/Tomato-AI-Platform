@@ -39,6 +39,9 @@ _PHONE_RE = re.compile(
     r"(?<![0-9०-९])(?:\+[0-9०-९]{2}[\s-]?)?[6-9६-९][0-9०-९]{9}(?![0-9०-९])"
     r"|(?<![0-9०-९])\+[0-9०-९]{1,3}[\s-]?[0-9०-९]{3,5}[\s-]?[0-9०-९]{4,8}(?![0-9०-९])"
 )
+_SECRET_RE = re.compile(
+    r"\b(?:tap_[0-9a-f]{12}_[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{25,})\b"
+)
 # Hindi & Hinglish PII patterns (names and addresses in Devanagari or romanized Hindi).
 _HINDI_NAME_RE = re.compile(
     r"(?:मेरा\s+नाम|नाम\s*[:\-]|मैं)\s+([\u0900-\u097F]{2,20}(?:\s+[\u0900-\u097F]{2,20}){0,2})"
@@ -46,7 +49,7 @@ _HINDI_NAME_RE = re.compile(
 )
 _HINGLISH_NAME_RE = re.compile(
     r"\b(?:mera\s+naam|my\s+name\s+is)\s+([A-Za-z]{2,20}(?:\s+[A-Za-z]{2,20}){0,2})"
-    r"(?=\s+(?:hai|h|he|from|speaking)\b|[,.!?]|$)",
+    r"(?=\s+(?:hai|h|he|and|from|speaking)\b|[,.!?]|$)",
     re.IGNORECASE,
 )
 _HINDI_ADDRESS_RE = re.compile(
@@ -87,10 +90,11 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def redact_pii(text: str) -> tuple[str, list[str]]:
-    """Replaces emails, PAN, Aadhaar, phones, and Hindi/Hinglish names & addresses."""
+    """Replaces emails, PAN, Aadhaar, phones, secrets, and Hindi/Hinglish names & addresses."""
     found: list[str] = []
     out = text
     for kind, pattern, placeholder in (
+        ("secret", _SECRET_RE, "[SECRET_REDACTED]"),
         ("email", _EMAIL_RE, "[EMAIL_REDACTED]"),
         ("pan", _PAN_RE, "[PAN_REDACTED]"),
         ("aadhaar", _AADHAAR_RE, "[AADHAAR_REDACTED]"),
@@ -120,32 +124,80 @@ def redact_pii(text: str) -> tuple[str, list[str]]:
     return out, found
 
 
-def _redact_content(content: Any, found: set[str]) -> Any:
-    if isinstance(content, str):
-        redacted, types = redact_pii(content)
+def _redact_any(value: Any, found: set[str]) -> Any:
+    if isinstance(value, str):
+        redacted, types = redact_pii(value)
         found.update(types)
         return redacted
-    if isinstance(content, list):
-        items = []
-        for part in content:
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                redacted, types = redact_pii(part["text"])
-                found.update(types)
-                items.append({**part, "text": redacted})
-            else:
-                items.append(part)
-        return items
-    return content
+    if isinstance(value, list):
+        return [_redact_any(item, found) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_any(item, found) for item in value]
+    if isinstance(value, dict):
+        return {k: _redact_any(v, found) for k, v in value.items()}
+    return value
+
+
+def redact_value(value: Any) -> tuple[Any, list[str]]:
+    """Recursively redacts PII from strings, lists, and nested JSON objects."""
+    found: set[str] = set()
+    return _redact_any(value, found), sorted(found)
+
+
+def _redact_json_or_text(raw: Any, found: set[str]) -> Any:
+    if not isinstance(raw, str):
+        return _redact_any(raw, found)
+    stripped = raw.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+        else:
+            if isinstance(parsed, (dict, list)):
+                redacted = _redact_any(parsed, found)
+                return json.dumps(redacted, separators=(",", ":"))
+    redacted_str, types = redact_pii(raw)
+    found.update(types)
+    return redacted_str
 
 
 def redact_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
-    """Redacts PII from chat messages before calling providers or storing caches."""
+    """Redacts PII from chat messages, nested tool calls, refusal, and names."""
     found: set[str] = set()
     cleaned: list[dict[str, Any]] = []
     for msg in messages:
         updated = dict(msg)
         if "content" in updated and updated["content"] is not None:
-            updated["content"] = _redact_content(updated["content"], found)
+            updated["content"] = _redact_any(updated["content"], found)
+        if isinstance(updated.get("name"), str):
+            redacted_name, types = redact_pii(updated["name"])
+            found.update(types)
+            updated["name"] = redacted_name
+        if isinstance(updated.get("refusal"), str):
+            redacted_ref, types = redact_pii(updated["refusal"])
+            found.update(types)
+            updated["refusal"] = redacted_ref
+        if isinstance(updated.get("tool_calls"), list):
+            new_calls: list[Any] = []
+            for call in updated["tool_calls"]:
+                if isinstance(call, dict):
+                    call_copy = dict(call)
+                    fn = call_copy.get("function")
+                    if isinstance(fn, dict):
+                        fn_copy = dict(fn)
+                        if "arguments" in fn_copy:
+                            fn_copy["arguments"] = _redact_json_or_text(fn_copy["arguments"], found)
+                        call_copy["function"] = fn_copy
+                    new_calls.append(call_copy)
+                else:
+                    new_calls.append(_redact_any(call, found))
+            updated["tool_calls"] = new_calls
+        if isinstance(updated.get("function_call"), dict):
+            fc = dict(updated["function_call"])
+            if "arguments" in fc:
+                fc["arguments"] = _redact_json_or_text(fc["arguments"], found)
+            updated["function_call"] = fc
         cleaned.append(updated)
     return cleaned, sorted(found)
 

@@ -44,6 +44,25 @@ redis.call('PEXPIRE', key, window)
 return {1, limit - count - 1, 0}
 """
 
+_IS_BLOCKED_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local cutoff = now - window
+
+redis.call('ZREMRANGEBYSCORE', key, '-inf', cutoff)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+  local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  if #oldest >= 2 then
+    return math.max(1000, (tonumber(oldest[2]) + window) - now)
+  end
+  return window
+end
+return 0
+"""
+
 
 @dataclass(frozen=True)
 class RateLimitResult:
@@ -81,6 +100,9 @@ class MemoryRateLimiter:
         cutoff = now - window_seconds
         while window and window[0] <= cutoff:
             window.popleft()
+        if not window:
+            del self._windows[key]
+            return 0
         if len(window) >= limit:
             return max(1, math.ceil((window[0] + window_seconds) - now))
         return 0
@@ -131,19 +153,27 @@ class RedisRateLimiter:
 
     async def is_blocked(self, key: str, limit: int, window_seconds: int = 60) -> int:
         now_ms = int(time.time() * 1000)
-        cutoff = now_ms - (window_seconds * 1000)
+        window_ms = window_seconds * 1000
         try:
             async with asyncio.timeout(self.timeout_seconds):
-                await self.redis.zremrangebyscore(f"tap:rl:{key}", "-inf", cutoff)
-                count = int(await self.redis.zcard(f"tap:rl:{key}"))
-                if count >= limit:
-                    oldest = await self.redis.zrange(f"tap:rl:{key}", 0, 0, withscores=True)
-                    if oldest:
-                        retry_ms = max(1000, int(oldest[0][1]) + window_seconds * 1000 - now_ms)
-                        return math.ceil(retry_ms / 1000)
-                    return window_seconds
-                return 0
+                retry_ms = int(
+                    await self.redis.eval(
+                        _IS_BLOCKED_LUA,
+                        1,
+                        f"tap:rl:{key}",
+                        str(now_ms),
+                        str(window_ms),
+                        str(limit),
+                    )
+                )
+            if retry_ms > 0:
+                return max(1, math.ceil(retry_ms / 1000))
+            return 0
         except Exception:
+            if self.fail_mode == "closed":
+                raise ApiError(
+                    503, "rate_limiter_unavailable", "Rate limiting service is unavailable."
+                ) from None
             return await self._emergency.is_blocked(f"em:{key}", limit, window_seconds)
 
     async def check(
@@ -194,6 +224,30 @@ class RedisRateLimiter:
             return RateLimitResult(True, limit, limit, 0, mode="fail_open")
 
 
+def _rate_limit_headers(limit: int, remaining: int, mode: str) -> dict[str, str]:
+    headers = {
+        "X-RateLimit-Limit": str(limit),
+        "X-RateLimit-Remaining": str(remaining),
+    }
+    if mode != "redis":
+        headers["X-RateLimit-Mode"] = mode
+    return headers
+
+
+def _raise_rate_limited(result: RateLimitResult) -> None:
+    raise ApiError(
+        429,
+        "rate_limit_exceeded",
+        f"Rate limit of {result.limit} requests per minute exceeded.",
+        headers={
+            "Retry-After": str(result.retry_after_seconds),
+            "X-RateLimit-Limit": str(result.limit),
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Mode": result.mode,
+        },
+    )
+
+
 async def enforce_rate_limit(
     request: Request,
     key: KeyRecord,
@@ -201,7 +255,7 @@ async def enforce_rate_limit(
     scope: str = "gateway",
     fail_policy: FailurePolicy = "degraded_local",
 ) -> dict[str, str]:
-    """Enforces per-API-key RPM if configured on the team or globally. Returns response headers."""
+    """Enforces team-wide and per-API-key RPM so creating keys cannot multiply team throughput."""
     settings: Settings = request.app.state.settings
     limit = key.rpm if key.rpm is not None else settings.default_rpm
     if limit is None:
@@ -209,24 +263,31 @@ async def enforce_rate_limit(
     limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
     if limiter is None:
         return {}
-    rl_key = f"key:{key.key_id}" if scope == "gateway" else f"{scope}:{key.key_id}"
-    result = await limiter.check(rl_key, limit, window_seconds=60, fail_policy=fail_policy)
+    team_rl_key = f"team:{key.team_id}" if scope == "gateway" else f"{scope}:team:{key.team_id}"
+    key_rl_key = f"key:{key.key_id}" if scope == "gateway" else f"{scope}:{key.key_id}"
+    team_res = await limiter.check(team_rl_key, limit, window_seconds=60, fail_policy=fail_policy)
+    if not team_res.allowed:
+        _raise_rate_limited(team_res)
+    key_res = await limiter.check(key_rl_key, limit, window_seconds=60, fail_policy=fail_policy)
+    if not key_res.allowed:
+        _raise_rate_limited(key_res)
+    remaining = min(team_res.remaining, key_res.remaining)
+    mode = key_res.mode if key_res.mode != "redis" else team_res.mode
+    return _rate_limit_headers(limit, remaining, mode)
+
+
+async def enforce_named_rate_limit(
+    request: Request,
+    bucket: str,
+    limit: int,
+    *,
+    fail_policy: FailurePolicy = "degraded_local",
+) -> dict[str, str]:
+    """Enforces a named sliding-window RPM limit (e.g. MCP or key-creation endpoints)."""
+    limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    if limiter is None:
+        return {}
+    result = await limiter.check(bucket, limit, window_seconds=60, fail_policy=fail_policy)
     if not result.allowed:
-        raise ApiError(
-            429,
-            "rate_limit_exceeded",
-            f"Rate limit of {result.limit} requests per minute exceeded.",
-            headers={
-                "Retry-After": str(result.retry_after_seconds),
-                "X-RateLimit-Limit": str(result.limit),
-                "X-RateLimit-Remaining": "0",
-                "X-RateLimit-Mode": result.mode,
-            },
-        )
-    headers = {
-        "X-RateLimit-Limit": str(result.limit),
-        "X-RateLimit-Remaining": str(result.remaining),
-    }
-    if result.mode != "redis":
-        headers["X-RateLimit-Mode"] = result.mode
-    return headers
+        _raise_rate_limited(result)
+    return _rate_limit_headers(result.limit, result.remaining, result.mode)

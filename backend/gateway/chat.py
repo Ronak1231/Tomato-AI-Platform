@@ -36,6 +36,8 @@ from gateway.guardrails import (
     check_blocked_topics,
     detect_prompt_injection,
     redact_messages,
+    redact_pii,
+    redact_value,
     validate_json_output,
 )
 from gateway.providers import Provider, ProviderRegistry, normalize_error, uses_tools
@@ -496,9 +498,17 @@ async def chat_completions(
                             {"reason": schema_err},
                         )
                     )
+                repair_assistant = content_text or ""
+                if (
+                    guardrails_on
+                    and settings.guardrails_redact_pii
+                    and bool(key.guardrail_config.get("redact_pii", True))
+                    and repair_assistant
+                ):
+                    repair_assistant, _ = redact_pii(repair_assistant)
                 repair_messages = [
                     *params["messages"],
-                    {"role": "assistant", "content": content_text or ""},
+                    {"role": "assistant", "content": repair_assistant},
                     {
                         "role": "user",
                         "content": (
@@ -533,10 +543,11 @@ async def chat_completions(
                                 {"reason": repaired_err},
                             )
                         )
+                    safe_err, _ = redact_pii(repaired_err)
                     raise ApiError(
                         502,
                         "invalid_structured_output",
-                        f"Model output failed JSON validation after repair retry: {repaired_err}",
+                        f"Model output failed JSON validation after repair retry: {safe_err}",
                     )
                 recorder.set_trace(guardrail_action="repaired")
             await recorder.finish("succeeded")
@@ -639,6 +650,20 @@ async def chat_completions(
             if tasks is not None:
                 tasks.add(shadow_task)
                 shadow_task.add_done_callback(tasks.discard)
+    if cache_enabled and cache is not None and not bypass_write:
+        _, resp_pii = redact_value(payload)
+        if resp_pii:
+            bypass_write = True
+            if guardrail_store is not None:
+                await guardrail_store.record(
+                    GuardrailEventRecord(
+                        key.team_id,
+                        request_id,
+                        "pii_cache_bypass",
+                        "bypassed",
+                        {"types": resp_pii},
+                    )
+                )
     if cache_enabled and cache is not None and not bypass_write:
         ttl = int(key.guardrail_config.get("cache_ttl_seconds", settings.cache_ttl_seconds))
         await cache.store(

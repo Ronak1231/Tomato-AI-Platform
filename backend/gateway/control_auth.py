@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 import time
@@ -508,22 +509,34 @@ def _extract_token(request: Request) -> str:
 
 async def _check_jti_revoked(request: Request, jti_raw: Any) -> bool:
     if not jti_raw:
-        return False
+        return True
     try:
         jti = uuid.UUID(str(jti_raw))
     except ValueError:
         return True
+    settings: Settings = request.app.state.settings
     redis = getattr(request.app.state, "redis", None)
     if redis is not None:
         try:
-            async with asyncio.timeout(request.app.state.settings.dependency_timeout_seconds):
+            async with asyncio.timeout(settings.dependency_timeout_seconds):
                 val = await redis.get(f"tap:revoked:{jti}")
-            return bool(val)
+            if val:
+                return True
         except Exception as error:
-            structlog.get_logger("gateway.auth").debug(
-                "redis_revocation_check_skipped", error_type=type(error).__name__
+            structlog.get_logger("gateway.auth").warning(
+                "redis_revocation_check_failed", error_type=type(error).__name__
             )
-    return await _user_store(request).is_token_revoked(jti)
+    try:
+        return bool(await _user_store(request).is_token_revoked(jti))
+    except Exception as error:
+        structlog.get_logger("gateway.auth").error(
+            "revocation_store_unavailable", error_type=type(error).__name__
+        )
+        raise ApiError(
+            503,
+            "revocation_check_unavailable",
+            "Unable to verify session revocation status.",
+        ) from None
 
 
 async def require_user(request: Request) -> UserRecord:
@@ -615,12 +628,88 @@ async def auth_status(request: Request) -> dict[str, bool]:
     }
 
 
+_RENDER_PRIVATE_PROXY_CIDRS = (
+    "127.0.0.0/8,::1/128,10.0.0.0/8,100.64.0.0/10,172.16.0.0/12,192.168.0.0/16"
+)
+# Cloudflare published edge CIDR blocks used in front of Render's ingress proxy.
+_CLOUDFLARE_EDGE_CIDRS = (
+    "173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,"
+    "108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,"
+    "162.158.0.0/15,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,"
+    "2400:cb00::/32,2606:4700::/32,2803:f800::/32,2405:b500::/32,2405:8100::/32,"
+    "2a06:98c0::/29,2c0f:f248::/32"
+)
+
+
+def _parse_proxy_cidrs(
+    raw: str,
+) -> tuple[list[ipaddress.IPv4Network | ipaddress.IPv6Network], set[str]]:
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    literals: set[str] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            literals.add(token.lower())
+    return (networks, literals)
+
+
+def _parse_trusted_proxies(
+    settings: Settings,
+) -> tuple[
+    list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    set[str],
+]:
+    raw = settings.trusted_proxies.strip()
+    if raw:
+        nets, literals = _parse_proxy_cidrs(raw)
+        return (nets, nets, literals)
+    if settings.environment == "production":
+        peer_nets, literals = _parse_proxy_cidrs(_RENDER_PRIVATE_PROXY_CIDRS)
+        hop_nets, _ = _parse_proxy_cidrs(f"{_RENDER_PRIVATE_PROXY_CIDRS},{_CLOUDFLARE_EDGE_CIDRS}")
+        return (peer_nets, hop_nets, literals)
+    return ([], [], set())
+
+
+def _is_trusted_proxy(
+    host: str,
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    literals: set[str],
+) -> bool:
+    if host.lower() in literals:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(addr in net for net in networks)
+
+
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    if forwarded:
-        return forwarded[:64]
     client = getattr(request, "client", None)
-    return str(client.host)[:64] if client and getattr(client, "host", None) else "unknown"
+    peer = str(client.host).strip() if client and getattr(client, "host", None) else "unknown"
+    settings: Settings = request.app.state.settings
+    peer_networks, hop_networks, literals = _parse_trusted_proxies(settings)
+    if not _is_trusted_proxy(peer, peer_networks, literals):
+        return peer[:64]
+
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    # Walk right-to-left skipping trusted proxy/CDN hops so leftmost spoofed values are ignored.
+    for raw_hop in reversed(forwarded.split(",")):
+        hop = raw_hop.strip()
+        if not hop:
+            continue
+        try:
+            addr = ipaddress.ip_address(hop)
+        except ValueError:
+            break
+        if not any(addr in net for net in hop_networks):
+            return str(addr)[:64]
+    return peer[:64]
 
 
 async def _enforce_auth_rate_limit(

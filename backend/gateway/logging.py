@@ -5,14 +5,28 @@ import re
 import sys
 import time
 import uuid
+from typing import Any
 
 import structlog
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from gateway.guardrails import redact_pii, redact_value
+
 REQUEST_ID_HEADER = "X-Request-ID"
 _VALID_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+
+
+def _scrub_log_event(
+    _logger: Any, _method_name: str, event_dict: structlog.typing.EventDict
+) -> structlog.typing.EventDict:
+    for key, value in list(event_dict.items()):
+        if isinstance(value, str):
+            event_dict[key], _ = redact_pii(value)
+        elif isinstance(value, (dict, list)):
+            event_dict[key], _ = redact_value(value)
+    return event_dict
 
 
 def configure_logging(level: str) -> None:
@@ -35,6 +49,7 @@ def configure_logging(level: str) -> None:
             processors=[
                 structlog.stdlib.ProcessorFormatter.remove_processors_meta,
                 structlog.processors.format_exc_info,
+                _scrub_log_event,
                 structlog.processors.JSONRenderer(),
             ],
         )

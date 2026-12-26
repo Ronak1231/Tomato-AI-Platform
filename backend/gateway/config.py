@@ -110,6 +110,9 @@ class Settings(BaseSettings):
     default_rpm: int | None = Field(default=None, ge=1, le=1_000_000)
     rate_limit_fail_mode: Literal["open", "closed"] = "open"
     rate_limit_degraded_cap: int = Field(default=20, ge=1, le=1000)
+    max_active_keys_per_team: int = Field(default=20, ge=1, le=500)
+    mcp_rpm: int = Field(default=60, ge=1, le=1_000_000)
+    mcp_ip_rpm: int = Field(default=120, ge=1, le=1_000_000)
     reservation_reap_interval_seconds: float = Field(default=30.0, gt=0, le=3600)
     default_max_output_tokens: int = Field(default=4096, ge=1, le=1_000_000)
     budget_reservation_ttl_seconds: int = Field(default=300, ge=30, le=86400)
@@ -133,6 +136,7 @@ class Settings(BaseSettings):
 
     # Control plane & CORS (M8)
     cors_origins: str = ""
+    trusted_proxies: str = ""
     admin_jwt_secret: SecretStr | None = Field(default=None, min_length=32)
     admin_bootstrap_token: SecretStr | None = Field(default=None, min_length=16)
     admin_bootstrap_email: str | None = None
